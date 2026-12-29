@@ -21,7 +21,7 @@ from jaxpt.modules.position import (
 @dataclass(eq=True, unsafe_hash=True)
 class Tiny_MoE_Config(Config):
     name: str = "Tiny_MoE"
-    dtype: jnp.dtype = jnp.bfloat16 # computation dype
+    dtype: jnp.dtype = jnp.bfloat16 # computation dtype
     param_dtype: jnp.dtype = jnp.float32 # parameter dtype
     block_size: int = 2048  # sequence length
     vocab_size: int = 50304  # 50257 padded to the nearest multiple of 64
