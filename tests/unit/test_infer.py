@@ -76,21 +76,29 @@ def test_generate_step_returns_tuple():
     print("✓ _generate_step returns tuple (sample_idxs, key)")
 
 
-def test_generate_completions_implementation():
-    """Test that generate_completions has proper implementation."""
-    import inspect
+def test_generate_completions_extends_each_prefix_to_max_length():
+    class AsciiTokenizer:
+        def encode(self, text):
+            return list(text.encode("ascii"))
 
-    source = inspect.getsource(generate_completions)
-    assert (
-        "_generate_step" in source
-    ), "generate_completions should call _generate_step"
-    assert (
-        "attn_mask" in source
-    ), "generate_completions should handle attention masks"
-    assert (
-        "jnp.concatenate" in source
-    ), "generate_completions should concatenate tokens"
-    print("✓ generate_completions has proper implementation")
+        def decode(self, tokens):
+            return bytes(tokens).decode("ascii")
+
+    class NextCharacterModel(nnx.Module):
+        def __call__(self, tokens, mask=None):
+            # Only the next ASCII character has nonzero sampling probability.
+            next_ids = tokens[..., None] + 1
+            return jnp.where(jnp.arange(128) == next_ids, 0.0, -jnp.inf)
+
+    completions = generate_completions(
+        model=NextCharacterModel(),
+        enc=AsciiTokenizer(),
+        prefix="ab",
+        num_completions=2,
+        max_length=5,
+    )
+
+    assert completions == ["abcde", "abcde"]
 
 
 def test_generate_alias():
@@ -111,7 +119,7 @@ if __name__ == "__main__":
     test_generate_functions_exist()
     test_partial_not_used_in_generate_functions()
     test_generate_step_returns_tuple()
-    test_generate_completions_implementation()
+    test_generate_completions_extends_each_prefix_to_max_length()
     test_generate_alias()
 
     print("\n✅ All bug fix verification tests passed!")
