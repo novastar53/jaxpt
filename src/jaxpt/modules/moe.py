@@ -136,8 +136,12 @@ class MOE(nnx.Module):
         self.experts = Experts(config, rngs)
         self.top_k = config.top_k
         self.n_experts = config.n_experts
-        self.load_factor = config.load_factor
-        self.expert_weight_priority = config.expert_weight_priority
+        # Admission uses a fixed per-sequence budget, even for short prefixes.
+        length = getattr(config, "routing_length", None) or config.block_size
+        self.expert_capacity = max(
+            1, int(config.load_factor * self.top_k * max(1, length / self.n_experts))
+        )
+        self.cached_expert_counts = None
         self.add_noise = False
         self.load_balance_loss = False
         self.z_loss = False
@@ -145,50 +149,31 @@ class MOE(nnx.Module):
         self.gate_noise_rngstream = rngs.gate_noise # TODO: Temporary fix for backward compatibility with Jax version 0.5.2
 
 
-    def _get_expert_inputs(self, x, gate_probs, expert_capacity):
-        T, _ = gate_probs.shape
-        _, C = x.shape
-        top_k_probs, expert_indices = jax.lax.top_k(gate_probs, self.top_k) # T, top_K
+    def _get_expert_inputs(self, x, gate_probs, expert_capacity, prior_counts=None):
+        """Assign each token's routes before considering any later token."""
+        weights, indices = jax.lax.top_k(gate_probs, self.top_k)
+        # Top-k selects distinct experts, so each token uses at most one
+        # slot per expert. Count requests independently in sequence order.
+        requests = jax.nn.one_hot(indices, self.n_experts, dtype=jnp.int32)
+        counts = jnp.cumsum(requests.sum(axis=1), axis=0)
+        positions = jnp.take_along_axis(counts, indices, axis=1) - 1
 
-        if self.expert_weight_priority:
-            # prioritize expert assignment by expert probs rather than than sequence order
-            batch_order = jnp.argsort(top_k_probs[:, 0], descending=True)
-            expert_indices = expert_indices[batch_order]
+        # Slots are local to this chunk, but earlier chunks consume capacity.
+        if prior_counts is not None:
+            remaining = self.expert_capacity - prior_counts[indices]
+            positions = jnp.where(positions < remaining, positions, expert_capacity)
 
-        # Swap the sequence (T) and top_k dimensions so that when the array is
-        # flattened, the higher ranked experts appear first.
-        expert_indices = jnp.swapaxes(expert_indices, 0, 1).ravel() # top_K * T
-        # Calculate the expert buffer positions all the tokens in the batch
-        expert_one_hot = jax.nn.one_hot(expert_indices, self.n_experts, dtype=jnp.int32) # top_K * T, n_experts
-        expert_positions = (jnp.cumsum(expert_one_hot, axis=0) * expert_one_hot) - 1 # top_K * T, n_experts
-        # Reshape the buffer index to match the original ordering and dimensions
-        expert_positions = expert_positions.reshape(-1, T, self.n_experts) # top_K, T, n_experts
-        expert_positions = jnp.swapaxes(expert_positions, 0, 1) # T, top_K, n_experts
-        # Extract the buffer positions for each token and k, 
-        expert_positions = jnp.max(expert_positions, axis=2) # T, top_K
-        # Restore the shape and order of expert_indices
-        expert_indices = jnp.swapaxes(expert_indices.reshape(-1, T), 0, 1) # T, top_K
+        # Use the same out-of-bounds positions to drop writes and zero reads.
+        inputs = jnp.zeros((self.n_experts, expert_capacity, x.shape[-1]), x.dtype)
+        inputs = inputs.at[indices, positions].set(x[:, None, :], mode="drop")
+        return weights, positions, indices, inputs
 
-        zeros = jnp.zeros((self.n_experts, expert_capacity, C), dtype=x.dtype) # n_experts, expert_cap, C
-
-        x = jnp.repeat(x, self.top_k, axis=0)
-        expert_inputs = zeros.at[expert_indices.ravel(), 
-                                 expert_positions.ravel()].set(x) # TDOO: This will overwrite tokens if expert capacity is exceeded. 
-
-        if self.expert_weight_priority:
-            original_order = jnp.argsort(batch_order)
-            expert_indices = expert_indices[original_order]        
-            expert_positions = expert_positions[original_order]
-
-        return top_k_probs, expert_positions, expert_indices, expert_inputs
-
-
-    def _collect_outputs(self, expert_outputs, expert_indices, expert_positions, 
-                        top_k_probs):
-        expert_outputs = expert_outputs[expert_indices, expert_positions]
-        expert_outputs = jnp.sum(top_k_probs[..., None] * expert_outputs, axis=1)
-        return expert_outputs
-
+    def _collect_outputs(self, expert_outputs, expert_indices, expert_positions,
+                         top_k_probs):
+        outputs = expert_outputs.at[expert_indices, expert_positions].get(
+            mode="fill", fill_value=0
+        )
+        return jnp.sum(top_k_probs[..., None] * outputs, axis=1)
 
     def __call__(self, x):
         '''
@@ -208,12 +193,20 @@ class MOE(nnx.Module):
             gate_logits *= noise
         gate_probs = jax.nn.softmax(gate_logits)
 
-        expert_capacity_per_batch = int(self.load_factor * self.top_k * max(1, T / self.n_experts))
-        (top_k_probs,
-         expert_positions,
-         expert_indices,
-         expert_inputs) = jax.vmap(
-            lambda x, l: self._get_expert_inputs(x, l, expert_capacity_per_batch))(x, gate_probs) # B, n_experts, expert_cap, C
+        # No expert can receive more than T distinct tokens in this call.
+        expert_capacity_per_batch = min(T, self.expert_capacity)
+        prior_counts = self.cached_expert_counts if self.config.use_cache else None
+        top_k_probs, expert_positions, expert_indices, expert_inputs = jax.vmap(
+            self._get_expert_inputs, in_axes=(0, 0, None, 0)
+        )(x, gate_probs, expert_capacity_per_batch, prior_counts)
+
+        if self.config.use_cache:
+            counts = jax.vmap(
+                lambda ids: jnp.bincount(ids.ravel(), length=self.n_experts)
+            )(expert_indices)
+            if prior_counts is not None:
+                counts += prior_counts
+            self.cached_expert_counts = jnp.minimum(counts, self.expert_capacity)
 
         top_k_probs = jax.lax.with_sharding_constraint(top_k_probs, spec)
         expert_positions = jax.lax.with_sharding_constraint(expert_positions, spec)

@@ -54,6 +54,7 @@ config = Tiny_MoE_Config(
     n_experts=16,
     n_layer=2,
     block_size=2048,
+    routing_length=trconf.T,
     n_head=9,
     n_kv_head=3,
     n_embed=576,

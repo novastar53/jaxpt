@@ -33,7 +33,7 @@ class Tiny_MoE_Config(Config):
     mesh: jax.sharding.Mesh | None = None  # device mesh
     top_k: int = 2  # number of top experts to use
     load_factor: float = 1.1 # load factor for expert buffers
-    expert_weight_priority: bool = True # sort expert buffer assignments by expert weight 
+    expert_weight_priority: bool = False  # Legacy option. Routing is always causal.
     load_balance_loss_coeff: float = 1e-2  # moe auxiliary loss coefficient
     z_loss_coeff: float = 1e-3 # moe z loss coefficient
     n_mlp_hidden: int = 2304  # number of hidden dimensions
@@ -65,6 +65,7 @@ class Tiny_MoE_Config(Config):
 
     embed_partition_spec: tuple = (None,)
     rmsnorm_partition_spec: tuple = (None,)
+    routing_length: int | None = None  # Defaults to the full context window.
 
 
 class GLU_Block(nnx.Module):
@@ -134,6 +135,9 @@ class MOE_Block(nnx.Module):
         self.z_loss = False
 
     def __call__(self, x, mask=None):
+        # A fresh KV cache starts a new expert budget for each sequence.
+        if self.attn.key_cache is None:
+            self.moe.cached_expert_counts = None
         x = x + self.attn(self.rms_n_1(x), mask=mask)
         output = self.moe(self.rms_n_2(x))
         x = x + output["y"]
