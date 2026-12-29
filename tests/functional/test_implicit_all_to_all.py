@@ -1,39 +1,54 @@
 import os
-
-os.environ["XLA_FLAGS"] = '--xla_force_host_platform_device_count=4'
+import subprocess
+import sys
 
 import jax
 import jax.numpy as jnp
-
-devices = jax.devices()
-num_devices = len(devices)
-print(f"num devices: {num_devices}")
-
-from jax.sharding import Mesh, PartitionSpec, NamedSharding
-
-mesh = Mesh(devices, ("devices",))
-spec = PartitionSpec("devices",)
-sharding = NamedSharding(mesh, spec)
-
-num_experts = num_devices
-expert_capacity = 3
-embed_length = 5
-batch_size = num_experts * 2
-
-x = jax.random.normal(jax.random.key(0), (batch_size, num_experts, embed_length))
-x = x.reshape(num_experts, -1, num_experts, 3)
-print(x)
-x = jax.lax.with_sharding_constraint(x, sharding)
-print(x.device)
+import numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 
-x = jnp.swapaxes(x, 0, 2)
-print(x.device)
+def test_implicit_all_to_all():
+    # XLA reads the device count at startup. Isolate it from other JAX tests.
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS="--xla_force_host_platform_device_count=4",
+    )
+    subprocess.run([sys.executable, __file__], env=env, check=True)
 
-x = jnp.reshape(x, (-1, 3))
-x = jax.lax.with_sharding_constraint(x, sharding)
-print(x.device)
-x = jnp.reshape(x, (num_devices, 2*num_devices, 3))
-print(x)
 
-print("Success")
+def _check_expert_sharding():
+    devices = jax.devices()
+    num_devices = len(devices)
+    assert num_devices == 4
+    mesh = Mesh(devices, ("devices",))
+    sharding = NamedSharding(mesh, PartitionSpec("devices"))
+
+    num_experts = num_devices
+    embed_length = 5
+    batch_size = num_devices * 2
+    inputs = np.arange(
+        batch_size * num_experts * embed_length, dtype=np.float32
+    ).reshape(batch_size, num_experts, embed_length)
+
+    @jax.jit
+    def route_to_experts(x):
+        x = x.reshape(num_devices, -1, num_experts, embed_length)
+        x = jax.lax.with_sharding_constraint(x, sharding)
+        x = jnp.swapaxes(x, 0, 2).reshape(-1, embed_length)
+        x = jax.lax.with_sharding_constraint(x, sharding)
+        return x.reshape(num_experts, batch_size, embed_length)
+
+    result = route_to_experts(jax.device_put(inputs, sharding))
+    assert result.shape == (num_experts, batch_size, embed_length)
+    assert result.sharding.is_equivalent_to(sharding, result.ndim)
+
+    # Each expert receives the first row from every device, then the second.
+    batch_order = np.arange(batch_size).reshape(num_devices, -1).T.ravel()
+    expected = inputs[batch_order].transpose(1, 0, 2)
+    np.testing.assert_array_equal(result, expected)
+
+
+if __name__ == "__main__":
+    _check_expert_sharding()
