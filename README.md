@@ -25,6 +25,13 @@ The main commands available in the Makefile are:
 
 To see all available commands and their descriptions, run: `make help`
 
+### Inference
+
+The [inference guide](docs/inference.md) covers batched generation, sampling
+and KV cache management. Run the [offline example](examples/generation_example.py)
+after `make dev` to compare full-sequence and cached decoding with a small,
+randomly initialized SmolLM.
+
 ### Training
 
 The training run can be reproduced using `notebooks/train_gpt2.ipynb`
