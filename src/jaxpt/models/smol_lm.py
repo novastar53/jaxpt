@@ -9,7 +9,7 @@ import orbax.checkpoint as ocp
 from jaxpt.modules.config import Config
 from jaxpt.modules.attention import GQ_Attention_w_RoPE
 from jaxpt.modules.mlp import GLU 
-from jaxpt.modules.position import calc_rope_omega_llama
+from jaxpt.modules.position import calc_rope_omega_llama, refresh_llama_rope
 from jaxpt.utils import create_sharded_model
 
 
@@ -145,14 +145,21 @@ class SmolLM(nnx.Module):
 
     @staticmethod
     def from_checkpoint(
-        fpath: str, rngs: nnx.Rngs, config=Optional[SmolLM_Config]
+        fpath: str,
+        rngs: nnx.Rngs,
+        config: Optional[SmolLM_Config] = None,
+        *,
+        use_checkpoint_rope: bool = False,
     ):
+        """Rebuild float32 phases unless the saved RoPE table is requested."""
         config = config if config else SmolLM_Config()
         model = SmolLM(config=config, rngs=rngs)
         _, _, other_state = nnx.split(model, nnx.RngState, ...)
         checkpointer = ocp.StandardCheckpointer()
         other_state = checkpointer.restore(fpath, target=other_state)
         nnx.update(model, other_state)
+        if not use_checkpoint_rope:
+            refresh_llama_rope(model)
         return model
 
 

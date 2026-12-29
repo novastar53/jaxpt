@@ -10,7 +10,7 @@ from jaxpt.modules.attention import GQ_Attention_w_RoPE
 from jaxpt.modules.mlp import GLU
 from jaxpt.modules.config import Config
 from jaxpt.utils import update_param, get_param
-from jaxpt.modules.position import calc_rope_omega_llama
+from jaxpt.modules.position import calc_rope_omega_llama, refresh_llama_rope
 
 
 @dataclass(eq=True, unsafe_hash=True)
@@ -148,11 +148,20 @@ class GQA_GLU_RoPE_GPT(nnx.Module):
         ckptr.wait_until_finished()
 
     @staticmethod
-    def from_checkpoint(fpath: str, rngs: nnx.Rngs, config=Optional[GQA_GLU_RoPE_GPTConfig]):
+    def from_checkpoint(
+        fpath: str,
+        rngs: nnx.Rngs,
+        config: Optional[GQA_GLU_RoPE_GPTConfig] = None,
+        *,
+        use_checkpoint_rope: bool = False,
+    ):
+        """Rebuild float32 phases unless the saved RoPE table is requested."""
         config = config if config else GQA_GLU_RoPE_GPTConfig()
-        model = GLU_RoPE_GPT(config=config, rngs=rngs)
+        model = GQA_GLU_RoPE_GPT(config=config, rngs=rngs)
         _, _, other_state = nnx.split(model, nnx.RngState, ...)
         checkpointer = ocp.StandardCheckpointer()
         other_state = checkpointer.restore(fpath, target=other_state)
         nnx.update(model, other_state)
+        if not use_checkpoint_rope:
+            refresh_llama_rope(model)
         return model

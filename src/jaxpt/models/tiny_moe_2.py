@@ -13,6 +13,7 @@ from jaxpt.modules.mlp import GLU, MLP
 from jaxpt.modules.moe import MOE
 from jaxpt.modules.position import (
     calc_rope_omega_llama,
+    refresh_llama_rope,
 )
 
 
@@ -187,9 +188,14 @@ class Tiny_MoE_2(nnx.Module):
 
     @staticmethod
     def from_checkpoint(
-        fpath: str, rngs: nnx.Rngs, config: Optional[Tiny_MoE_2_Config] = None, sharding: Optional[jax.sharding.NamedSharding] = None
+        fpath: str,
+        rngs: nnx.Rngs,
+        config: Optional[Tiny_MoE_2_Config] = None,
+        sharding: Optional[jax.sharding.NamedSharding] = None,
+        *,
+        use_checkpoint_rope: bool = False,
     ):
-    
+        """Rebuild float32 phases unless the saved RoPE table is requested."""
         default = jax.random.key(1337)
         gate_noise = jax.random.key(42)
         rngs = nnx.Rngs(default=default, gate_noise=gate_noise)
@@ -205,6 +211,8 @@ class Tiny_MoE_2(nnx.Module):
         checkpointer = ocp.StandardCheckpointer()
         other_state = checkpointer.restore(fpath, target=other_state)
         model = nnx.merge(graphdef, rngstate, other_state)
+        if not use_checkpoint_rope:
+            refresh_llama_rope(model)
         for i in range(len(model.h)):
             if hasattr(model.h[i], "moe"):
                 #model.h[i].moe.gate_noise_rngstream = rngs["gate_noise"].fork()

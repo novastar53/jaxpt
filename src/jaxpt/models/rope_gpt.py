@@ -11,6 +11,7 @@ from jaxpt.modules.config import Config
 from jaxpt.utils import update_param, get_param
 from jaxpt.modules.position import (
     calc_rope_omega_llama,
+    refresh_llama_rope,
     calc_rope_omega_classic,
     RoPE_Llama,
     RoPE_Classic,
@@ -141,11 +142,20 @@ class RoPE_GPT(nnx.Module):
         ckptr.wait_until_finished()
 
     @staticmethod
-    def from_checkpoint(fpath: str, rngs: nnx.Rngs, config=Optional[RoPE_GPTConfig]):
+    def from_checkpoint(
+        fpath: str,
+        rngs: nnx.Rngs,
+        config: Optional[RoPE_GPTConfig] = None,
+        *,
+        use_checkpoint_rope: bool = False,
+    ):
+        """Rebuild float32 phases unless the saved RoPE table is requested."""
         config = config if config else RoPE_GPTConfig()
         model = RoPE_GPT(config=config, rngs=rngs)
         _, _, other_state = nnx.split(model, nnx.RngState, ...)
         checkpointer = ocp.StandardCheckpointer()
         other_state = checkpointer.restore(fpath, target=other_state)
         nnx.update(model, other_state)
+        if not use_checkpoint_rope:
+            refresh_llama_rope(model)
         return model

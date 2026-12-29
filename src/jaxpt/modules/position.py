@@ -4,6 +4,15 @@ import flax.nnx as nnx
 import jax.numpy as jnp
 
 
+def _rope_angles(n_embed, n_head, block_size, rope_base_freq):
+    """Build one float32 phase per position and pair of head dimensions."""
+    head_dim = n_embed // n_head
+    exponents = jnp.arange(0, head_dim, 2, dtype=jnp.float32) / head_dim
+    frequencies = jnp.asarray(rope_base_freq, dtype=jnp.float32) ** exponents
+    positions = jnp.arange(block_size, dtype=jnp.float32)
+    return positions[:, None] * frequencies[None, :]
+
+
 def calc_rope_omega_classic(
     n_embed: int,
     n_head: int,
@@ -11,16 +20,9 @@ def calc_rope_omega_classic(
     rope_base_freq: float,
     dtype: jnp.dtype,
 ) -> nnx.Variable:
-    query_size = n_embed // n_head
-    pow = jnp.arange(0, query_size, 2, dtype=dtype)
-    omega = rope_base_freq ** (pow / query_size)
-    omega = jnp.expand_dims(omega, axis=0)
-    omega = jnp.repeat(omega, 2, axis=1)
-    omega = jnp.repeat(omega, block_size, axis=0)
-    pos = jnp.arange(0, block_size, dtype=dtype)
-    pos = jnp.expand_dims(pos, axis=1)
-    omega = omega * pos
-    return nnx.Variable(omega)
+    """Interleave phases in float32 regardless of the model's dtype."""
+    angles = _rope_angles(n_embed, n_head, block_size, rope_base_freq)
+    return nnx.Variable(jnp.repeat(angles, 2, axis=-1))
 
 
 def calc_rope_omega_llama(
@@ -30,14 +32,25 @@ def calc_rope_omega_llama(
     rope_base_freq: float,
     dtype: jnp.dtype,
 ) -> nnx.Variable:
-    query_size = n_embed // n_head
-    pow = jnp.arange(0, query_size, 2, dtype=dtype)
-    omega = rope_base_freq ** (pow / query_size)
-    omega = jnp.concat([omega, omega], axis=0)
-    pos = jnp.arange(0, block_size, dtype=dtype)
-    pos = jnp.expand_dims(pos, axis=1)
-    omega = omega * pos
-    return nnx.Variable(omega)
+    """Duplicate phases across head halves in float32 for every model dtype."""
+    angles = _rope_angles(n_embed, n_head, block_size, rope_base_freq)
+    return nnx.Variable(jnp.concatenate((angles, angles), axis=-1))
+
+
+def refresh_llama_rope(model):
+    """Rebuild the shared table after loading potentially rounded phases."""
+    if not model.h:
+        return
+    config = model.config
+    # All layers reference the same variable. Casting old phases to float32
+    # cannot recover positions that were already rounded in the checkpoint.
+    model.h[0].attn.omega.value = calc_rope_omega_llama(
+        config.n_embed,
+        config.n_head,
+        config.block_size,
+        config.rope_theta,
+        config.dtype,
+    ).value
 
 
 class RoPE(abc.ABC):
@@ -45,39 +58,26 @@ class RoPE(abc.ABC):
         self.omega = omega
 
     @abc.abstractmethod
-    def apply_rope(self, v):
+    def rotate_half(self, x):
         pass
+
+    def apply_rope(self, v, offset=0):
+        # Broadcast [time, head_dim] across batch and heads. Round only once,
+        # after the rotation, so attention and the KV cache keep their dtype.
+        angles = self.omega[offset : offset + v.shape[1], :].astype(jnp.float32)
+        angles = angles[:, None, :]
+        x = v.astype(jnp.float32)
+        y = x * jnp.cos(angles) + self.rotate_half(x) * jnp.sin(angles)
+        return y.astype(v.dtype)
 
 
 class RoPE_Classic(RoPE):
-    def __init__(self, omega):
-        super().__init__(omega)
-
-    def apply_rope(self, v):
-        v = v.swapaxes(1, 2)
-        omega = self.omega[: v.shape[-2], :]
-        a = v * jnp.cos(omega)
-        b = v * jnp.sin(omega)
-        b = b.reshape(-1, 2)[..., ::-1]
-        b = b.at[..., -1].multiply(-1).reshape(v.shape)
-        y = a + b
-        y = y.swapaxes(1, 2)
-        return y
+    def rotate_half(self, x):
+        pairs = jnp.stack((x[..., 1::2], -x[..., ::2]), axis=-1)
+        return pairs.reshape(x.shape)
 
 
 class RoPE_Llama(RoPE):
-    def __init__(self, omega):
-        super().__init__(omega)
-
     def rotate_half(self, x):
         n = x.shape[-1] // 2
-        return jnp.concat((-x[..., n:], x[..., :n]), axis=-1)
-
-    def apply_rope(self, v, offset=0):
-        v = v.swapaxes(1, 2)
-        omega = self.omega[offset : offset + v.shape[-2], :]
-        a = v * jnp.cos(omega)
-        b = self.rotate_half(v) * jnp.sin(omega)
-        y = a + b
-        y = y.swapaxes(1, 2)
-        return y
+        return jnp.concatenate((-x[..., n:], x[..., :n]), axis=-1)
