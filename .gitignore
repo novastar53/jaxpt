@@ -169,3 +169,18 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Local credentials
+*.pem
+/alpha-448101-282bc1b884cd.json
+
+# macOS and local editor settings
+.DS_Store
+/.vscode/
+/*.code-workspace
+
+# Local evaluation data, training logs and duplicate plot
+/hellaswag/hellaswag_val.jsonl
+/*_logs.txt
+/2025-08-22 14:23:14,866 - root - INFO - .txt
+/gpt2_135mm_fineweb-edu_14_03_2025.png
