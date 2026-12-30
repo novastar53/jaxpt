@@ -16,18 +16,43 @@ from jaxpt.models import (
 from jaxpt.modules.moe import MOE
 
 
-def make_router(*, priority=False):
+def make_router(*, priority=False, top_k=2):
     config = Tiny_MoE_2_Config(
         n_embed=4,
         n_mlp_hidden=8,
         n_experts=4,
         block_size=8,
-        top_k=2,
+        top_k=top_k,
         load_factor=1.0,
         expert_weight_priority=priority,
         dtype=jnp.float32,
     )
     return MOE(config, nnx.Rngs(0))
+
+
+def load_balance_loss(top_k, probabilities):
+    with Mesh(jax.devices()[:1], ("devices",)):
+        router = make_router(top_k=top_k)
+        router.load_balance_loss = True
+        router.router_gate.kernel.value = jnp.eye(4)
+        # An identity gate takes log probabilities directly to softmax.
+        x = jnp.log(jnp.asarray(probabilities, dtype=jnp.float32))
+        return router(x[None, ...])["load_balance_loss"]
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 4])
+def test_uniform_load_balance_loss_is_one(top_k):
+    loss = load_balance_loss(top_k, [[0.25] * 4] * 2)
+    np.testing.assert_allclose(loss, 1.0, rtol=1e-6)
+
+
+@pytest.mark.parametrize("top_k, expected", [(1, 2.0), (2, 1.375), (4, 1.0)])
+def test_nonuniform_load_balance_loss(top_k, expected):
+    # Both tokens prefer A, with B and C as their respective second choices.
+    # Mean probabilities are (0.5, 0.175, 0.2, 0.125). For k=2 the assignment
+    # fractions are (0.5, 0.25, 0.25, 0), giving 4 * (0.25 + 0.04375 + 0.05).
+    loss = load_balance_loss(top_k, [[0.6, 0.25, 0.1, 0.05], [0.4, 0.1, 0.3, 0.2]])
+    np.testing.assert_allclose(loss, expected, rtol=1e-6)
 
 
 def test_later_first_choice_cannot_displace_earlier_second_choice():

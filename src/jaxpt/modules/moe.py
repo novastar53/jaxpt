@@ -241,7 +241,8 @@ class MOE(nnx.Module):
         y = jax.lax.with_sharding_constraint(y, spec)
 
         if self.load_balance_loss is True:
-            frac_tokens = jnp.bincount(expert_indices.flatten(), length=self.n_experts) / (2 * B * T) # distribution of tokens across experts
+            assignment_counts = jnp.bincount(expert_indices.ravel(), length=self.n_experts)
+            frac_tokens = assignment_counts / expert_indices.size
             frac_router_probs = jnp.sum(gate_probs, axis=(0, 1)) / (B * T) # distribution of gate probabilities across experts
             load_balance_loss = jnp.sum(frac_tokens * frac_router_probs) * self.n_experts
             output["load_balance_loss"] = load_balance_loss
