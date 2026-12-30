@@ -79,3 +79,18 @@ def test_sft_example_order_and_masks(monkeypatch, lengths, devices, batch):
 def test_sft_empty_dataset_fails_clearly(monkeypatch, lengths):
     with pytest.raises(ValueError, match="no (shards|examples)"):
         make_loader(monkeypatch, lengths)()
+
+
+@pytest.mark.parametrize("bad_id", [-1, 65536])
+def test_invalid_sft_token_rejected(monkeypatch, bad_id):
+    loader = make_loader(monkeypatch, [1, 1])
+    rows = np.zeros((1, 3, BLOCK + 1), dtype=np.int32)
+    rows[0, 0, -1] = bad_id
+    data = BytesIO()
+    np.save(data, rows)
+    loader.bucket.blob(
+        loader.shards[1]
+    ).download_as_bytes.return_value = data.getvalue()
+    loader()
+    with pytest.raises(ValueError, match="uint16"):
+        loader()

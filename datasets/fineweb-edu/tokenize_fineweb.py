@@ -190,6 +190,17 @@ def _write_documents(args, documents, state, checkpoint_path, total_docs=None):
             raise ValueError(
                 f"Invalid checkpoint token_offset for document {index}"
             )
+        # Check the whole document before publishing even its first shard.
+        tokens = np.asarray(tokens)
+        if not np.issubdtype(tokens.dtype, np.integer):
+            raise ValueError(
+                f"Document {index}: expected integer token IDs for uint16, got {tokens.dtype}"
+            )
+        low, high = tokens.min(), tokens.max()
+        if low < 0 or high > 65535:
+            raise ValueError(
+                f"Document {index}: token IDs {low}..{high} outside uint16 range 0..65535"
+            )
         while offset < len(tokens):
             count = min(args.shard_size - filled, len(tokens) - offset)
             shard[filled : filled + count] = tokens[offset : offset + count]

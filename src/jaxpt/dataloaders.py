@@ -18,6 +18,17 @@ BIN_MAGIC_NUMBER = 20240520
 BIN_HEADER_SIZE = 256  # 256 int32 values = 1024 bytes
 
 
+def _validate_token_ids(tokens: np.ndarray) -> None:
+    """Reject lossy conversions before copying into a uint16 batch."""
+    if tokens.dtype == np.uint16 or not tokens.size:
+        return
+    if not np.issubdtype(tokens.dtype, np.integer):
+        raise ValueError(f"Expected integer token IDs for uint16, got {tokens.dtype}")
+    low, high = tokens.min(), tokens.max()
+    if low < 0 or high > 65535:
+        raise ValueError(f"Token IDs {low}..{high} outside uint16 range 0..65535")
+
+
 def load_bin_shard(filepath: str | Path) -> np.ndarray:
     """
     Load a modded-nanogpt .bin shard file.
@@ -126,9 +137,9 @@ start pos:      {start_shard_pos}
                 empty_shards = 0
 
             count = min(len(buf) - filled, self.shard_size - self.shard_pos)
-            buf[filled : filled + count] = self.shard[
-                self.shard_pos : self.shard_pos + count
-            ]
+            tokens = self.shard[self.shard_pos : self.shard_pos + count]
+            _validate_token_ids(tokens)
+            buf[filled : filled + count] = tokens
             filled += count
             self.shard_pos += count
 
@@ -563,9 +574,9 @@ class SFT_CloudDataLoader:
                 continue
 
             count = min(len(buffer) - filled, self.shard_size - self.shard_pos)
-            buffer[filled : filled + count] = self.shard[
-                self.shard_pos : self.shard_pos + count
-            ]
+            rows = self.shard[self.shard_pos : self.shard_pos + count]
+            _validate_token_ids(rows[:, 0, :])
+            buffer[filled : filled + count] = rows
             self.shard_pos += count
             filled += count
 

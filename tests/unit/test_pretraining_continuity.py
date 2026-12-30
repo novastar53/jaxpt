@@ -85,3 +85,9 @@ def test_streaming_continuity_across_examples_and_restart():
 def test_empty_stream_fails_without_looping():
     with pytest.raises(ValueError, match="no tokens"):
         OfflineStream([])
+
+
+@pytest.mark.parametrize("bad_id", [-1, 65536])
+def test_streaming_rejects_invalid_token_ids(bad_id):
+    with pytest.raises(ValueError, match="uint16"):
+        OfflineStream([[1, 2, 3], [bad_id]])()

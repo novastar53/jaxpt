@@ -195,3 +195,20 @@ def test_exact_final_boundary_saves_next_document(job, tmp_path):
     job.run()
     assert before == shards(tmp_path)
     assert not job.checkpoint.exists()
+
+
+@pytest.mark.parametrize("bad_id", [-1, 65536, 128000, 1.5])
+def test_invalid_document_rejected_before_publishing(job, tmp_path, bad_id):
+    job.docs.append({"text": [1] * job.args.shard_size + [bad_id]})
+    with pytest.raises(ValueError, match="uint16"):
+        job.run()
+    assert not shards(tmp_path)
+    assert not job.checkpoint.exists()
+
+
+def test_uint16_boundaries_preserved(job, tmp_path):
+    job.docs.append({"text": [0, 65535]})
+    job.run()
+    with np.load(next(tmp_path.glob("*.npz"))) as archive:
+        assert archive["tokens"].dtype == np.uint16
+        np.testing.assert_array_equal(archive["tokens"], [99, 0, 65535])

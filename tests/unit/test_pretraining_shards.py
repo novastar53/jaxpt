@@ -101,3 +101,19 @@ def test_metadata_only_directory_has_no_shards(tmp_path, load):
     (tmp_path / "checkpoint.json").write_text("{}")
     with pytest.raises(FileNotFoundError, match="shards"):
         load()
+
+
+def test_uint16_boundaries_across_shards(tmp_path, load):
+    np.save(tmp_path / "train_1.npy", np.array([0, 65535], dtype=np.uint16))
+    np.savez(
+        tmp_path / "train_2.npz", tokens=np.array([65535, 0, 1], dtype=np.int32)
+    )
+    assert_batch(load(), np.array([0, 65535, 65535, 0, 1]))
+
+
+@pytest.mark.parametrize("bad_id", [-1, 65536, 128000, 1.5])
+def test_invalid_lookahead_token_rejected(tmp_path, load, bad_id):
+    np.save(tmp_path / "train_1.npy", np.arange(4, dtype=np.uint16))
+    np.savez(tmp_path / "train_2.npz", tokens=np.array([bad_id]))
+    with pytest.raises(ValueError, match="uint16"):
+        load()()
