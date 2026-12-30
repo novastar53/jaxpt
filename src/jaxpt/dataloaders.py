@@ -88,6 +88,8 @@ class BaseDataLoader(ABC):
         self.shard_pos = start_shard_pos
         self.shard = self._load_shard()
         self.shard_size = len(self.shard)
+        if not 0 <= self.shard_pos <= self.shard_size:
+            raise ValueError("Starting position is outside the pretraining shard")
 
         if not quiet:
             logger.info(f"""{self.__class__.__name__} initialized:
@@ -106,38 +108,33 @@ start pos:      {start_shard_pos}
         return len(self.shards) * self.shard_size
 
     def __call__(self):
-        # preallocate buffer
-        buf_size = self.B * self.T * self.D + 1
-        buf = np.zeros((buf_size,), dtype=np.uint16)
-
-        if self.shard_pos + buf_size < self.shard_size:
-            buf[:] = self.shard[self.shard_pos : self.shard_pos + buf_size]
-            self.shard_pos += buf_size
-        else:
-            # fill the remaining shard
-            buf_prefix = self.shard_size - self.shard_pos
-            buf[:buf_prefix] = self.shard[self.shard_pos :]
-            buf_pos = buf_prefix
-
-            # load the next shard
-            self.cur_shard += 1
-            self.shard = self._load_shard()
-            self.shard_pos = 0
-
-            # fill full shards
-            while buf_pos + self.shard_size <= buf_size:
-                buf[buf_pos : buf_pos + self.shard_size] = self.shard
-                buf_pos += self.shard_size
+        shape = (self.D, self.B, self.T)
+        buf = np.empty(int(self.D * self.B * self.T) + 1, dtype=np.uint16)
+        filled = 0
+        empty_shards = 0
+        while filled < len(buf):
+            if self.shard_pos == self.shard_size:
                 self.cur_shard += 1
                 self.shard = self._load_shard()
+                self.shard_size = len(self.shard)
+                self.shard_pos = 0
+                if self.shard_size == 0:
+                    empty_shards += 1
+                    if empty_shards >= len(self.shards):
+                        raise ValueError("Pretraining shards contain no tokens")
+                    continue
+                empty_shards = 0
 
-            # final partial shard
-            self.shard_pos = buf_size - buf_pos
-            buf[buf_pos:] = self.shard[: self.shard_pos]
+            count = min(len(buf) - filled, self.shard_size - self.shard_pos)
+            buf[filled : filled + count] = self.shard[
+                self.shard_pos : self.shard_pos + count
+            ]
+            filled += count
+            self.shard_pos += count
 
-        X = buf[:-1].reshape((self.D, self.B, self.T))
-        Y = buf[1:].reshape((self.D, self.B, self.T))
-        return X, Y
+        # The final target is the next batch's first input, even across shards.
+        self.shard_pos -= 1
+        return buf[:-1].reshape(shape), buf[1:].reshape(shape)
 
     @abstractmethod
     def _list_shards(self, label: str | None) -> list[str]:
@@ -488,22 +485,16 @@ class StreamingHuggingfaceDataLoader(BaseDataLoader):
         return NotImplementedError
 
     def _load_shard(self):
-        try:
-            example = next(self.iter_ds)
-        except StopIteration:
+        # Try the remaining examples, then at most one full pass after wraparound.
+        for _ in range(2):
+            for example in self.iter_ds:
+                if example["text"] is None:
+                    continue
+                tokens = self.tokenizer.encode(example["text"])
+                if len(tokens):
+                    return np.asarray(tokens)
             self.iter_ds = iter(self.ds)
-            example = next(self.iter_ds)
-
-        while example["text"] is None:
-            try:
-                example = next(self.iter_ds)
-            except StopIteration:
-                self.iter_ds = iter(self.ds)
-                example = next(self.iter_ds)
-
-        tokens = self.tokenizer.encode(example["text"])
-        self.shard_size = len(tokens)
-        return np.array(tokens)
+        raise ValueError("Pretraining stream contains no tokens")
 
 
 class SFT_CloudDataLoader:
