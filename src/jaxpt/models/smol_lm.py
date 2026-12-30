@@ -1,14 +1,16 @@
+import math
 from typing import Literal, Optional
 from dataclasses import dataclass
 
 import jax
+import numpy as np
 import flax.nnx as nnx
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
 from jaxpt.modules.config import Config
 from jaxpt.modules.attention import GQ_Attention_w_RoPE
-from jaxpt.modules.mlp import GLU 
+from jaxpt.modules.mlp import GLU
 from jaxpt.modules.position import calc_rope_omega_llama, refresh_llama_rope
 from jaxpt.utils import create_sharded_model
 
@@ -59,6 +61,7 @@ class SmolLM_Config(Config):
     rms_n_2_sharding: tuple = (None,)
     rms_n_f_sharding: tuple = (None,)
 
+
 class Block(nnx.Module):
     def __init__(
         self, config: SmolLM_Config, rope_omega: nnx.Variable, rngs: nnx.Rngs
@@ -73,7 +76,9 @@ class Block(nnx.Module):
             dtype=config.dtype,
             rngs=rngs,
         )
-        self.attn = GQ_Attention_w_RoPE(config, rope_omega=rope_omega, rngs=rngs)
+        self.attn = GQ_Attention_w_RoPE(
+            config, rope_omega=rope_omega, rngs=rngs
+        )
         self.rms_n_2 = nnx.RMSNorm(
             config.n_embed,
             epsilon=config.ln_epsilon,
@@ -163,140 +168,141 @@ class SmolLM(nnx.Module):
         return model
 
 
+def _validate_hf_config(config, hf):
+    expected = {
+        "hidden_size": config.n_embed,
+        "num_hidden_layers": config.n_layer,
+        "num_attention_heads": config.n_head,
+        "num_key_value_heads": config.n_kv_head,
+        "intermediate_size": config.n_mlp_hidden,
+        "vocab_size": config.vocab_size,
+        "hidden_act": config.glu_activation,
+        "rms_norm_eps": config.ln_epsilon,
+        "tie_word_embeddings": True,
+    }
+    for field, value in expected.items():
+        actual = getattr(hf, field)
+        if actual != value:
+            raise ValueError(
+                f"Incompatible {field}: expected {value}, got {actual}"
+            )
+    if (
+        config.attention_bias
+        or config.mlp_bias
+        or hf.attention_bias
+        or hf.mlp_bias
+    ):
+        raise ValueError("SmolLM conversion requires bias-free projections")
+    if hf.head_dim != config.n_embed // config.n_head:
+        raise ValueError("Incompatible head_dim")
+    # JaxPT stores the reciprocal of the Hugging Face RoPE base.
+    if hf.rope_scaling or not math.isclose(
+        config.rope_theta * hf.rope_theta, 1.0
+    ):
+        raise ValueError("Incompatible RoPE settings")
+
+
 def from_hf_pretrained(
     config: SmolLM_Config, rngs: nnx.Rngs, sharded=False
 ) -> SmolLM:
+    if sharded and config.mesh is None:
+        raise ValueError("A mesh is required for sharded SmolLM import")
     import torch
+
+    source = (
+        load_hf_pretrained()
+        if config.name == "SmolLM"
+        else load_hf_pretrained(model_name=config.name)
+    )
+    _validate_hf_config(config, source.config)
+    state = source.state_dict()
     if sharded:
-        m = SmolLM(config, rngs)
+        m = create_sharded_model(SmolLM, config, rngs, config.mesh)
     else:
-        m = create_sharded_model(SmolLM, config, rngs)
+        m = SmolLM(config, rngs)
 
-    graphdef, flax_params, other_state = nnx.split(m, nnx.Param, ...)
+    def assign(param, weight):
+        values = weight.detach().cpu().float().numpy()
+        if values.shape != param.value.shape:
+            raise ValueError(
+                f"Expected shape {param.value.shape}, got {values.shape}"
+            )
+        array = np.asarray(values, dtype=param.value.dtype)
+        placement = param.value.sharding if sharded else None
+        param.value = jax.device_put(array, placement, may_alias=False)
 
-    hf_m = load_hf_pretrained(model_name=config.name)
-    state = hf_m.state_dict()
-
-    flax_params.wte.embedding.value = jnp.array(
-        state["model.embed_tokens.weight"].numpy(), dtype=config.dtype
-    )
-    flax_params.rms_n_f.scale.value = jnp.array(
-        state["model.norm.weight"].numpy(), dtype=config.dtype
-    )
-
-    for i in range(len(flax_params.h)):
-        # MLP weights
-        flax_params.h[i].mlp.gate.kernel.value = jnp.array(
-            state[f"model.layers.{i}.mlp.gate_proj.weight"].numpy().T,
-            dtype=config.dtype,
+    assign(m.wte.embedding, state["model.embed_tokens.weight"])
+    assign(m.rms_n_f.scale, state["model.norm.weight"])
+    for i, block in enumerate(m.h):
+        prefix = f"model.layers.{i}."
+        assign(block.rms_n_1.scale, state[prefix + "input_layernorm.weight"])
+        assign(
+            block.rms_n_2.scale,
+            state[prefix + "post_attention_layernorm.weight"],
         )
-        flax_params.h[i].mlp.c_fc.kernel.value = jnp.array(
-            state[f"model.layers.{i}.mlp.up_proj.weight"].numpy().T,
-            dtype=config.dtype,
+        assign(block.mlp.gate.kernel, state[prefix + "mlp.gate_proj.weight"].T)
+        assign(block.mlp.c_fc.kernel, state[prefix + "mlp.up_proj.weight"].T)
+        assign(
+            block.mlp.c_proj.kernel, state[prefix + "mlp.down_proj.weight"].T
         )
-        flax_params.h[i].mlp.c_proj.kernel.value = jnp.array(
-            state[f"model.layers.{i}.mlp.down_proj.weight"].numpy().T,
-            dtype=config.dtype,
+        attn = prefix + "self_attn."
+        assign(block.attn.wq.kernel, state[attn + "q_proj.weight"].T)
+        assign(block.attn.wproj.kernel, state[attn + "o_proj.weight"].T)
+        kv = torch.cat(
+            (state[attn + "k_proj.weight"], state[attn + "v_proj.weight"]),
+            dim=0,
         )
-
-        # RMS Norm weights
-        flax_params.h[i].rms_n_1.scale.value = jnp.array(
-            state[f"model.layers.{i}.input_layernorm.weight"].numpy(),
-            dtype=config.dtype,
-        )
-        flax_params.h[i].rms_n_2.scale.value = jnp.array(
-            state[f"model.layers.{i}.post_attention_layernorm.weight"].numpy(),
-            dtype=config.dtype,
-        )
-
-        # Causal self-attention weights
-        flax_params.h[i].attn.wproj.kernel.value = jnp.array(
-            state[f"model.layers.{i}.self_attn.o_proj.weight"].numpy().T,
-            dtype=config.dtype,
-        )
-        flax_params.h[i].attn.wq.kernel.value = jnp.array(
-            state[f"model.layers.{i}.self_attn.q_proj.weight"].numpy().T,
-            dtype=config.dtype,
-        )
-        wk = jnp.array(
-            state[f"model.layers.{i}.self_attn.k_proj.weight"].numpy().T,
-            dtype=config.dtype,
-        )
-        wv = jnp.array(
-            state[f"model.layers.{i}.self_attn.v_proj.weight"].numpy().T,
-            dtype=config.dtype,
-        )
-        wkv = jnp.concatenate([wk, wv], axis=1)
-        flax_params.h[i].attn.wkv.kernel.value = jnp.array(
-            wkv, dtype=config.dtype
-        )
-
-    m = nnx.merge(graphdef, flax_params, other_state)
-
+        assign(block.attn.wkv.kernel, kv.T)
     return m
 
 
 def load_hf_pretrained(model_name="HuggingFaceTB/SmolLM-135M"):
-    import torch
     from transformers import AutoModelForCausalLM
 
-    model = AutoModelForCausalLM.from_pretrained(model_name)
-    return model
+    return AutoModelForCausalLM.from_pretrained(model_name)
 
 
 def convert_to_hf(m: SmolLM):
     import torch
-    import numpy as np
 
-    _, flax_params, _ = nnx.split(m, nnx.Param, ...)
-    hf_smol_llm = load_hf_pretrained()
+    # Training runs can use local checkpoint labels as config.name.
+    model = load_hf_pretrained()
+    _validate_hf_config(m.config, model.config)
 
-    state = hf_smol_llm.state_dict()
+    def tensor(array):
+        # NumPy's bfloat16 extension is not accepted by torch.from_numpy.
+        return torch.from_numpy(np.array(array, dtype=np.float32))
 
-    state["model.embed_tokens.weight"] = torch.from_numpy(
-        np.array(flax_params.wte.embedding.value)
-    )
-    state["model.norm.weight"] = torch.from_numpy(
-        np.array(flax_params.rms_n_f.scale.value)
-    )
+    embedding = tensor(m.wte.embedding.value)
+    state = {
+        "model.embed_tokens.weight": embedding,
+        "lm_head.weight": embedding,
+        "model.norm.weight": tensor(m.rms_n_f.scale.value),
+    }
+    for i, block in enumerate(m.h):
+        prefix = f"model.layers.{i}."
+        state[prefix + "input_layernorm.weight"] = tensor(
+            block.rms_n_1.scale.value
+        )
+        state[prefix + "post_attention_layernorm.weight"] = tensor(
+            block.rms_n_2.scale.value
+        )
+        state[prefix + "mlp.gate_proj.weight"] = tensor(
+            block.mlp.gate.kernel.value.T
+        )
+        state[prefix + "mlp.up_proj.weight"] = tensor(
+            block.mlp.c_fc.kernel.value.T
+        )
+        state[prefix + "mlp.down_proj.weight"] = tensor(
+            block.mlp.c_proj.kernel.value.T
+        )
+        attn = prefix + "self_attn."
+        state[attn + "q_proj.weight"] = tensor(block.attn.wq.kernel.value.T)
+        state[attn + "o_proj.weight"] = tensor(block.attn.wproj.kernel.value.T)
+        key, value = jnp.split(block.attn.wkv.kernel.value, 2, axis=1)
+        state[attn + "k_proj.weight"] = tensor(key.T)
+        state[attn + "v_proj.weight"] = tensor(value.T)
 
-    for i in range(len(flax_params.h)):
-        # MLP weights
-        state[f"model.layers.{i}.mlp.gate_proj.weight"] = torch.from_numpy(
-            np.array(flax_params.h[i].mlp.gate.kernel.value).T
-        )
-        state[f"model.layers.{i}.mlp.up_proj.weight"] = torch.from_numpy(
-            np.array(flax_params.h[i].mlp.c_fc.kernel.value).T
-        )
-        state[f"model.layers.{i}.mlp.down_proj.weight"] = torch.from_numpy(
-            np.array(flax_params.h[i].mlp.c_proj.kernel.value).T
-        )
-
-        # RMS Norm weights
-        state[f"model.layers.{i}.input_layernorm.weight"] = torch.from_numpy(
-            np.array(flax_params.h[i].rms_n_1.scale.value)
-        )
-        state[f"model.layers.{i}.post_attention_layernorm.weight"] = (
-            torch.from_numpy(np.array(flax_params.h[i].rms_n_2.scale.value))
-        )
-
-        # Causal self-attention weights
-        len_k = m.config.n_kv_head * m.config.n_embed // m.config.n_head
-        state[f"model.layers.{i}.self_attn.o_proj.weight"] = torch.from_numpy(
-            np.array(flax_params.h[i].attn.wproj.kernel.value)
-        )
-        state[f"model.layers.{i}.self_attn.q_proj.weight"] = torch.from_numpy(
-            np.array(flax_params.h[i].attn.wq.kernel.value)
-        )
-        wk = flax_params.h[i].attn.wkv.kernel.value[:, :len_k]
-        state[f"model.layers.{i}.self_attn.k_proj.weight"] = torch.from_numpy(
-            np.array(wk.T)
-        )
-        wv = flax_params.h[i].attn.wkv.kernel.value[:, len_k:]
-        state[f"model.layers.{i}.self_attn.v_proj.weight"] = torch.from_numpy(
-            np.array(wv.T)
-        )
-
-    hf_smol_llm.load_state_dict(state, strict=True)
-
-    return hf_smol_llm
+    model.load_state_dict(state, strict=True)
+    model.tie_weights()
+    return model
