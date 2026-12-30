@@ -1,6 +1,5 @@
 import time
 import os
-import sys
 import requests
 from pathlib import Path
 
@@ -12,8 +11,7 @@ import flax.nnx as nnx
 import tiktoken
 import optax
 
-from jaxpt.models import GPT, from_huggingface_pretrained, GPTConfig
-from transformers import FlaxGPT2LMHeadModel, GPT2LMHeadModel
+from jaxpt.models import GPT, GPTConfig
 
 dataset_url = "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl"
 DATA_CACHE_DIR = Path() / "hellaswag"
@@ -30,39 +28,46 @@ def _download_hellaswag():
                 file.write(data)
 
 
+def _ending_losses(model: GPT, tokens, mask):
+    """Return mean next-token loss per ending, excluding prompt and padding."""
+    batch, choices, length = tokens.shape
+    rows = tokens.reshape(batch * choices, length)
+    logits = model(rows)
+    losses = optax.softmax_cross_entropy_with_integer_labels(
+        logits[:, :-1, :], rows[:, 1:]
+    ).reshape(batch, choices, length - 1)
+    valid = mask[..., 1:].astype(jnp.bool_)
+    counts = valid.sum(axis=-1)
+    sums = jnp.where(valid, losses, 0).sum(axis=-1, dtype=jnp.float32)
+    # A padded candidate has no targets and must never beat a real ending.
+    return jnp.where(counts > 0, sums / jnp.maximum(counts, 1), jnp.inf)
+
+
 @nnx.jit
 def _predict(model: GPT, tokens, mask):
-    logits = model(tokens)
-    logits = logits[:, :-1, :]  # remove the last token
-    logits_flat = logits.reshape(-1, logits.shape[-1])
-    tokens = tokens[:, 1:]  # remove the first token
-    tokens_flat = tokens.reshape(-1)
-    losses = optax.softmax_cross_entropy_with_integer_labels(
-        logits_flat, tokens_flat
-    )
-    mask = mask[..., 1:]
-    losses = losses.reshape(tokens.shape[0], -1)
-    losses = losses * mask
-    losses = losses.sum(axis=1) / mask.sum(axis=1)
-    pred = losses.argmin()
-    return pred
+    return _ending_losses(model, tokens, mask).argmin(axis=-1)
 
 
 class HellaSwag:
     def __init__(self, model, batch_size=8):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         _download_hellaswag()
         self.file = open(
             os.path.join(DATA_CACHE_DIR, "hellaswag_val.jsonl"), "r"
         )
         self.tokenizer = tiktoken.get_encoding("gpt2")
         self.batch_size = batch_size
-        self.idx = 0
+        self.num_examples = sum(1 for _ in self.file)
+        self.file.seek(0)
         self.model = model
 
     def __iter__(self):
         return self
 
     def __next__(self):
+        if self.file.closed:
+            raise StopIteration
         examples = []
         for _ in range(self.batch_size):
             line = self.file.readline()
@@ -88,9 +93,11 @@ class HellaSwag:
         max_seq_len = max(t.shape[1] for t in batch_tokens)
         batch_size = len(batch_tokens)
 
-        tokens_batch = jnp.zeros((batch_size, max_num_endings, max_seq_len), dtype=jnp.int32)
+        tokens_batch = jnp.zeros(
+            (batch_size, max_num_endings, max_seq_len), dtype=jnp.int32
+        )
         masks_batch = jnp.zeros((batch_size, max_num_endings, max_seq_len))
-        for i, (t, m) in enumerate(zip(batch_tokens, batch_masks)):
+        for i, (t, m) in enumerate(zip(batch_tokens, batch_masks, strict=True)):
             n_end, seq_len = t.shape
             tokens_batch = tokens_batch.at[i, :n_end, :seq_len].set(t)
             masks_batch = masks_batch.at[i, :n_end, :seq_len].set(m)
@@ -128,7 +135,21 @@ class HellaSwag:
         return tokens, mask, label
 
     def __len__(self):
-        return len(self.valid)
+        return (self.num_examples + self.batch_size - 1) // self.batch_size
+
+
+def evaluate(batches):
+    """Return (correct, total) across all questions, including partial batches."""
+    correct = total = 0
+    start = time.perf_counter()
+    for _, predictions, labels in batches:
+        total += len(labels)
+        correct += int(np.count_nonzero(np.asarray(predictions) == labels))
+        rate = total / (time.perf_counter() - start)
+        print(
+            f"correct {correct} | total {total} | acc {100 * correct / total:0.2f}% | rate {rate:0.1f}/sec"
+        )
+    return correct, total
 
 
 if __name__ == "__main__":
@@ -149,29 +170,8 @@ if __name__ == "__main__":
         dtype=jnp.bfloat16, vocab_size=50304, sdpa_implementation="xla"
     )
     model = GPT.from_checkpoint(checkpoint, rngs=rngs, config=config)
-    # model = from_huggingface_pretrained(rngs=rngs)
-    # model = GPT2LMHeadModel.from_pretrained("gpt2")
     model.eval()
-
-    hellaswag = HellaSwag(model)
-
-    total, correct = 0, 0
-    start = time.time()
-    for _example, pred, label in hellaswag:
-        # print(example["ctx"])
-        # for ending in example["endings"]:
-        #    print(ending)
-        # print(pred, label)
-        # print("----------")
-        # print(f"Processed: {total}", end="\r")
-        total += 1
-        correct += int(pred == label)
-
-        if total % 1 == 0:
-            delta = time.time() - start
-            rate = total / delta
-            print(
-                f"correct {correct} | total {total} | acc {100 * correct / total:0.2f}% | rate {rate:0.1f}/sec "
-            )
-
+    correct, total = evaluate(HellaSwag(model))
+    if not total:
+        raise ValueError("HellaSwag validation set is empty")
     print(f"Accuracy: {100 * correct / total}%")
