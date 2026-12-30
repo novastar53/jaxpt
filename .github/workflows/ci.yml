@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_PYTHON: "3.12.8"
+
+jobs:
+  tests:
+    name: CPU tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      JAX_PLATFORMS: cpu
+      HF_HUB_OFFLINE: "1"
+      TIKTOKEN_CACHE_DIR: ${{ github.workspace }}/.cache/tiktoken
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.26"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Check lockfile and install CPU dependencies
+        run: |
+          uv lock --check
+          uv sync --locked --extra ci
+      - name: Compile tracked Python files
+        shell: bash
+        run: git ls-files -z '*.py' | xargs -0 .venv/bin/python -m py_compile
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TIKTOKEN_CACHE_DIR }}
+          key: tiktoken-gpt2-${{ hashFiles('uv.lock') }}
+      - name: Check PyTorch and prime the GPT-2 tokenizer
+        run: .venv/bin/python -c 'import torch, tiktoken; tiktoken.get_encoding("gpt2")'
+      - name: Run full test suite
+        run: .venv/bin/python -m pytest -ra --junitxml=pytest.xml
+      - name: Upload test results
+        if: ${{ !cancelled() && hashFiles('pytest.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-results
+          path: pytest.xml
+          retention-days: 7
+
+  lint:
+    name: Ruff (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.26"
+          enable-cache: false
+      - name: Report existing lint issues
+        shell: bash
+        run: git ls-files -z '*.py' | xargs -0 uvx ruff@0.12.9 check --exit-zero --output-format=github

@@ -25,6 +25,25 @@ The main commands available in the Makefile are:
 
 To see all available commands and their descriptions, run: `make help`
 
+### CPU tests and continuous integration
+
+[CI](.github/workflows/ci.yml) runs on pull requests targeting `main`, pushes
+to `main`, and manual runs. It checks the lockfile, compiles tracked Python
+files and runs the full pytest suite. Ruff reports findings separately
+without blocking the tests.
+
+To reproduce the tests locally without replacing your training environment:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=.venv-ci
+uv sync --locked --extra ci --python 3.12.8
+.venv-ci/bin/python -c 'import tiktoken; tiktoken.get_encoding("gpt2")'
+JAX_PLATFORMS=cpu HF_HUB_OFFLINE=1 .venv-ci/bin/python -m pytest -ra
+```
+
+The first run downloads the GPT-2 tokenizer files. Leave
+`JAX_NUM_CPU_DEVICES` unset so individual tests can configure their CPU devices.
+
 ### Inference
 
 The [inference guide](docs/inference.md) covers batched generation, sampling

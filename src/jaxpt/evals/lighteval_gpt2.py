@@ -80,7 +80,7 @@ def parse_args():
     parser.add_argument(
         "--tasks",
         type=str,
-        default="lighteval|arc:easy|0|0," #leaderboard|arc:challenge|0|0,helm|piqa|0|0,helm|siqa|0|0,leaderboard|hellaswag|0|0,helm|openbookqa|0|0,leaderboard|winogrande|0|0,lighteval|triviaqa|0|0,lighteval|race:high|0|0",
+        default="lighteval|arc:easy|0|0,",  #leaderboard|arc:challenge|0|0,helm|piqa|0|0,helm|siqa|0|0,leaderboard|hellaswag|0|0,helm|openbookqa|0|0,leaderboard|winogrande|0|0,lighteval|triviaqa|0|0,lighteval|race:high|0|0",
         help="Comma-separated list of tasks to run",
     )
     parser.add_argument(
