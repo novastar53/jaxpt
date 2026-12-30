@@ -5,16 +5,26 @@ import sys
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 
-def test_implicit_all_to_all():
+@pytest.mark.parametrize(
+    "inherited_count", [None, "8"], ids=["unset", "eight-devices"]
+)
+def test_implicit_all_to_all(monkeypatch, inherited_count):
+    if inherited_count is None:
+        monkeypatch.delenv("JAX_NUM_CPU_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("JAX_NUM_CPU_DEVICES", inherited_count)
+
     # XLA reads the device count at startup. Isolate it from other JAX tests.
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
         XLA_FLAGS="--xla_force_host_platform_device_count=4",
     )
+    env.pop("JAX_NUM_CPU_DEVICES", None)
     subprocess.run([sys.executable, __file__], env=env, check=True)
 
 
