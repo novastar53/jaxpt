@@ -68,7 +68,6 @@ config = Tiny_MoE_Config(
     ln_epsilon=1e-5,
     sdpa_implementation="xla",
 )
-config.expert_partition_spec = PartitionSpec("devices")
 
 
 def trapezoidal_schedule(step):

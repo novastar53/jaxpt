@@ -31,9 +31,9 @@ print(f"Running on {platform}")
 from pathlib import Path
 import sys
 
-jaxpt_dir = str(Path().absolute().parent / "src" )
+jaxpt_dir = str(Path(__file__).resolve().parents[1] / "src")
 
-sys.path.append(jaxpt_dir)
+sys.path.insert(0, jaxpt_dir)
 print(jaxpt_dir)
 
 
@@ -59,8 +59,6 @@ num_devices = len(devices)
 print("Available devices:", num_devices)
 
 requested_device = "gpu"
-
-jax.config.update("jax_platform_name", requested_device) # Make sure we're using the GPU
 
 device = jax.default_backend()
 if device != requested_device:
@@ -165,7 +163,7 @@ config = Tiny_MoE_Config(dtype=jnp.bfloat16, \
 pprint(config)
 
 with mesh:
-    m = create_sharded_model(Tiny_MoE, config, rngs)
+    m = create_sharded_model(Tiny_MoE, config, rngs, mesh)
     #m = load_checkpoint(Tiny_MoE, output_dir, config, "run_20250716_htlpzj", 381469, rngs)
     #m = load_checkpoint_from_gcloud(Mobile_LLM, config, output_dir, "alpha_training_runs", "run_20250521_pakugd", "9000", rngs)
     #m = from_hf_pretrained(config, rngs)
@@ -194,31 +192,7 @@ with mesh:
 
 # In[ ]:
 
-import orbax.checkpoint as ocp
-
-def save_optimizer_state(optimizer):
-  state_dirpath = (
-    output_dir / optimizer.model.config.name / "optimizer_checkpoints" / run_dirname
-  )
-  state_dirpath.mkdir(parents=True, exist_ok=True)
-  _, state = nnx.split(optimizer)
-  state.model = None
-  cp = ocp.StandardCheckpointer()
-  print(f"Saving optimizer state to {state_dirpath}/step-{optimizer.step.value.item()}")
-  cp.save(state_dirpath / f"step-{optimizer.step.value.item()}", state)
-  cp.wait_until_finished()
-
-def load_optimizer_state(model, optimizer, run_dirname, step):
-  cp = ocp.StandardCheckpointer()
-  graphdef, state = nnx.split(optimizer)
-  state_model = state.model
-  state.model = None
-  state = cp.restore(output_dir / optimizer.model.config.name / "optimizer_checkpoints" / run_dirname / f"step-{step}", target=state)
-  state.model = state_model
-  optimizer = nnx.merge(graphdef, state)
-  return optimizer
-
-
+from jaxpt.checkpointers import save_optimizer_state, load_optimizer_state
 import dataclasses
 
 import optax
@@ -231,9 +205,9 @@ import optax
 @dataclasses.dataclass
 class TrainerConfig:
   num_tokens: int = int(236e9)
-  num_tokens_per_batch: int = 2**19  # 2**19, 0.5 million as per the GPT 3.5 paper
-  mB: int = 32 * num_devices
+  num_tokens_per_batch: int = 2**19
   T: int = 2048
+  mB: int = num_tokens_per_batch // T  # Global sequences per update
   max_steps: int = int(num_tokens // num_tokens_per_batch)
   max_lr: float = 6e-4
   min_lr: float = max_lr * 0.1
@@ -242,32 +216,10 @@ class TrainerConfig:
   print_interval: int = 100
   eval_interval: int = 5000
   checkpoint_interval: int = 10000
-  grad_accumulation_steps: int = num_tokens_per_batch // (mB * T) # Number of steps over which to average the gradient
 
 trconf = TrainerConfig()
-
-##############
-# CPU Config #
-##############
-
-'''
-trconf = TrainerConfig(
-  num_tokens_per_batch=2**9,
-  mB=2**4,
-  T=2**5,
-  max_steps=9*48, # 6 epoch(s)
-  max_lr=6e-4,
-  min_lr=6e-5,
-  max_grad_norm=1.0,
-  warmup_steps=10,
-  print_interval=1,
-  eval_interval=50,
-  checkpoint_interval=0,
-
-)
-
-trconf.grad_accumulation_steps =  trconf.num_tokens_per_batch // (trconf.mB * trconf.T * num_devices) # Number of steps over which to average the gradient
-'''
+if trconf.mB * trconf.T != trconf.num_tokens_per_batch or trconf.mB % mesh.size:
+    raise ValueError("The token budget must split into whole sequences on every device")
 
 # Set up the optimizer
 def trapezoidal_schedule(step):
@@ -291,7 +243,9 @@ plt.show()
 # First split the model into params and variables
 graphdef, params, variables = nnx.split(m, nnx.Param, nnx.Variable)
 # Then create a mask for the weight decay params
-weight_decay_mask = jax.tree_util.tree_map(lambda x: len(x.shape) > 1, params)
+weight_decay_mask = jax.tree.map(
+    lambda p: p.value.ndim > 1, params, is_leaf=lambda p: isinstance(p, nnx.Param)
+)
 
 tx = optax.chain(
     optax.clip_by_global_norm(trconf.max_grad_norm),
@@ -299,7 +253,7 @@ tx = optax.chain(
     #optax.adafactor(trapezoidal_schedule, weight_decay_rate=0.01, weight_decay_mask=weight_decay_mask),
     #optax.adam(trapezoidal_schedule)
 )
-optimizer = nnx.Optimizer(m, tx)
+optimizer = nnx.Optimizer(m, tx, wrt=nnx.Param)
 
 # count the number of weight decay params
 def f(x, y):
@@ -312,8 +266,8 @@ weight_decay_param_count = jax.tree_util.tree_reduce(lambda x, y: x + y, weight_
 
 print(f"weight decay param count: {weight_decay_param_count:,}")
 pprint(trconf)
-print(f"effective batch size: {trconf.grad_accumulation_steps * trconf.mB}")
-print(f"effective batch size per device: ", trconf.grad_accumulation_steps * trconf.mB // num_devices)
+print(f"effective batch size: {trconf.mB}")
+print(f"effective batch size per device: ", trconf.mB // num_devices)
 
 
 # ### DataLoader and Validation Setup
@@ -376,43 +330,41 @@ import optax
 
 import matplotlib.pyplot as plt
 
-#from jaxpt.train import moe_loss_fn, loss_fn
-
 def moe_loss_fn(model, batch, targets):
-    logits, aux_loss = model(batch, None)
-    loss = optax.softmax_cross_entropy_with_integer_labels(logits, targets)
-    return loss.mean() + model.config.aux_loss_coeff * aux_loss, (aux_loss, logits)
+    logits, balance_loss, _ = model(batch)
+    loss = optax.softmax_cross_entropy_with_integer_labels(logits, targets).mean()
+    return loss + model.config.load_balance_loss_coeff * balance_loss, balance_loss
+
 
 @nnx.jit
 def train_step(model, optimizer, batch, target):
-    batch = batch.squeeze()
-    target = target.squeeze()
-    (loss, (aux_loss, logits)), grads = nnx.value_and_grad(moe_loss_fn, has_aux=True)(model, batch, target)
-    optimizer.update(grads)
-    return loss, aux_loss, logits
+    (loss, balance_loss), grads = nnx.value_and_grad(
+        moe_loss_fn, has_aux=True
+    )(model, batch, target)
+    optimizer.update(model, grads)
+    return loss, balance_loss
+
 
 with mesh:
   data_sharding = NamedSharding(mesh, PartitionSpec("devices",))
-  m.train(add_noise=True, aux_loss=True)
+  m.train(add_noise=True, load_balance_loss=True, z_loss=False)
   try:
     while step < trconf.max_steps:
       batch, target = train_dl()
-      batch = jax.device_put(batch.squeeze(), data_sharding)
-      target = jax.device_put(target.squeeze(), data_sharding)
-      avg_loss, aux_loss, logits = train_step(m, optimizer, batch, target)
+      batch = jax.device_put(batch.squeeze(axis=0), data_sharding)
+      target = jax.device_put(target.squeeze(axis=0), data_sharding)
+      avg_loss, aux_loss = train_step(m, optimizer, batch, target)
       #avg_loss.block_until_ready()
       if step % trconf.print_interval == 0:
         if not start:
           start = time.time()
           iter_time = -1
-          sub_step_time = -1
           tokens_per_sec = -1
         else:
           iter_time = (time.time() - start) / trconf.print_interval
-          sub_step_time = iter_time / trconf.grad_accumulation_steps
-          tokens_per_sec = trconf.mB * trconf.T * trconf.grad_accumulation_steps / iter_time
+          tokens_per_sec = trconf.num_tokens_per_batch / iter_time
 
-        tokens_processed = (step+1) * trconf.grad_accumulation_steps * trconf.mB * trconf.T
+        tokens_processed = (step+1) * trconf.num_tokens_per_batch
         lr = trapezoidal_schedule(step)
         avg_loss = avg_loss.item()
 
@@ -439,5 +391,5 @@ with mesh:
     plt.savefig(log_dir / f"{run_dirname}.png", dpi=300, bbox_inches="tight", transparent=True)
 
     save_checkpoint(m, output_dir, run_dirname, step)
-    save_optimizer_state(optimizer)
+    save_optimizer_state(output_dir, run_dirname, config, optimizer)
     print("Done.")

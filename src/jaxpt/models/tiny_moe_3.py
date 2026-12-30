@@ -2,6 +2,7 @@ from typing import Literal, Optional
 from dataclasses import dataclass
 
 import jax
+from jax.sharding import PartitionSpec
 import flax.nnx as nnx
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
@@ -61,6 +62,7 @@ class Tiny_MoE_3_Config(Config):
 
     embed_partition_spec: tuple = (None,)
     rmsnorm_partition_spec: tuple = (None,)
+    expert_partition_spec: PartitionSpec = PartitionSpec("devices")
 
 
 class GLU_Block(nnx.Module):
