@@ -81,6 +81,45 @@ def test_cached_rotation_matches_full_sequence_past_256(make_angles, rotation):
         np.testing.assert_array_equal(chunk, full[:, start:end])
 
 
+@pytest.mark.parametrize("prefill", [0, 3, 4])
+def test_cached_rope_rejects_overflow_without_mutating_cache(prefill):
+    config = models.SmolLM_Config(
+        vocab_size=16,
+        n_embed=16,
+        n_head=4,
+        n_kv_head=2,
+        n_mlp_hidden=32,
+        n_layer=2,
+        block_size=4,
+        use_cache=True,
+    )
+    model = models.SmolLM(config, nnx.Rngs(0))
+    tokens = jnp.array([[1, 2, 3, 4, 5]])
+    if prefill:
+        model(tokens[:, :prefill])
+
+    caches = [
+        (block.attn.key_cache, block.attn.value_cache) for block in model.h
+    ]
+    # With one position left, two new tokens used to share the last phase.
+    with pytest.raises(
+        ValueError, match="Sequence length 5 exceeds model context limit 4"
+    ):
+        model(tokens[:, prefill:])
+
+    for block, (key, value) in zip(model.h, caches, strict=True):
+        assert block.attn.key_cache is key
+        assert block.attn.value_cache is value
+
+    if prefill < config.block_size:
+        # A shorter retry that exactly fills the window must still be valid.
+        actual = model(tokens[:, prefill : config.block_size])
+        reference = models.SmolLM(config, nnx.Rngs(0))(
+            tokens[:, : config.block_size]
+        )
+        np.testing.assert_allclose(actual, reference[:, prefill:], atol=1e-6)
+
+
 def test_bfloat16_attention_cache_preserves_adjacent_keys():
     config = models.SmolLM_Config(
         n_embed=16,

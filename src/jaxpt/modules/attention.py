@@ -300,6 +300,16 @@ class GQ_Attention_w_RoPE(GQ_Attention, RoPE_Llama):
 
     def __call__(self, x, mask=None):
         B, x_T, C = x.shape
+        cache_len = 0
+        if self.config.use_cache and self.key_cache is not None:
+            cache_len = self.key_cache.shape[1]
+        # A single remaining RoPE row would broadcast over the entire chunk.
+        if cache_len + x_T > self.config.block_size:
+            raise ValueError(
+                f"Sequence length {cache_len + x_T} exceeds model context "
+                f"limit {self.config.block_size}"
+            )
+
         head_dim = C // self.n_head
 
         q = self.wq(x)  # (B, x_T, C)
@@ -316,13 +326,10 @@ class GQ_Attention_w_RoPE(GQ_Attention, RoPE_Llama):
             q = self.q_norm(q)
             k = self.k_norm(k)
 
-        if self.config.use_cache is True and self.key_cache is not None:
-            cache_len = self.key_cache.shape[1]
+        q = self.apply_rope(q, offset=cache_len)
+        k = self.apply_rope(k, offset=cache_len)
 
-            # Apply RoPE to new tokens only, with position offset
-            q = self.apply_rope(q, offset=cache_len)
-            k = self.apply_rope(k, offset=cache_len)
-
+        if cache_len:
             # Pad q with zeros for cached positions
             q_prev = jnp.zeros((B, cache_len, self.n_head, head_dim), dtype=q.dtype)
             q = jnp.concat([q_prev, q], axis=1)
@@ -330,22 +337,17 @@ class GQ_Attention_w_RoPE(GQ_Attention, RoPE_Llama):
             # Concatenate cached (post-RoPE) with new (post-RoPE)
             k = jnp.concat((self.key_cache, k), axis=1)
             v = jnp.concat((self.value_cache, v), axis=1)
-        else:
-            # No cache or first call - apply RoPE from position 0
-            q = self.apply_rope(q, offset=0)
-            k = self.apply_rope(k, offset=0)
 
         # Compute attention
         y = _calc_attention(
             q, k, v, implementation=self.implementation, mask=mask
         )
 
-        if self.config.use_cache is True:
-            if self.key_cache is not None:
+        if self.config.use_cache:
+            if cache_len:
                 y = y[:, -x_T:, ...]  # Only return new positions
-            # Cache post-RoPE k/v, truncated to block_size
-            self.key_cache = k[:, -self.config.block_size:, :]
-            self.value_cache = v[:, -self.config.block_size:, :]
+            self.key_cache = k
+            self.value_cache = v
 
         y = jnp.reshape(y, (B, -1, C))
         y = self.wproj(y)
