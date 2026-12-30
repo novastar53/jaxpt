@@ -523,38 +523,37 @@ class SFT_CloudDataLoader:
         self.cur_shard = 0
         self.shard_pos = 0
         self.shards = self._list_shards(label)
+        if not self.shards:
+            raise ValueError("SFT dataset contains no shards")
         self.shard = self._load_shard()
-        self.shard_size = len(self.shard)
 
     def __call__(self):
         buffer = np.empty(
             (self.device_rank * self.batch_size, 3, 1 + self.block_size),
             dtype=np.uint16,
         )
-        if (
-            self.shard_pos + self.device_rank * self.batch_size
-            <= self.shard_size
-        ):
-            buffer[:] = self.shard[
-                self.shard_pos : self.shard_pos
-                + self.device_rank * self.batch_size,
-                :,
-                :,
+        filled = 0
+        empty_shards = 0
+        while filled < len(buffer):
+            if self.shard_pos == self.shard_size:
+                if self.shard_size == 0:
+                    empty_shards += 1
+                    if empty_shards >= len(self.shards):
+                        raise ValueError("SFT dataset contains no examples")
+                else:
+                    empty_shards = 0
+                self.cur_shard = (self.cur_shard + 1) % len(self.shards)
+                self.shard = self._load_shard()
+                self.shard_pos = 0
+                continue
+
+            count = min(len(buffer) - filled, self.shard_size - self.shard_pos)
+            buffer[filled : filled + count] = self.shard[
+                self.shard_pos : self.shard_pos + count
             ]
-            self.shard_pos += self.device_rank * self.batch_size
-        else:
-            # use up the remaining shard
-            rem = self.shard_size - self.shard_pos
-            buffer[:rem] = self.shard[self.shard_pos :, :, :]
-            # load the next shard
-            self.shard = self._load_shard()
-            self.cur_shard += 1
-            self.shard_pos = 0
-            # fill the remaining buffer
-            buffer[rem:] = self.shard[
-                : self.device_rank * self.batch_size - rem, :, :
-            ]
-            self.shard_pos = self.device_rank * self.batch_size - rem
+            self.shard_pos += count
+            filled += count
+
         x = buffer[:, 0, :-1].reshape(
             (self.device_rank, self.batch_size, self.block_size)
         )
@@ -587,8 +586,6 @@ class SFT_CloudDataLoader:
     def _load_shard(self):
         from io import BytesIO
 
-        if self.cur_shard >= len(self.shards):
-            self.cur_shard = 0
         shard_name = self.shards[self.cur_shard]
         blob = self.bucket.blob(shard_name)
         data = blob.download_as_bytes()
