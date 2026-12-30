@@ -1,83 +1,113 @@
+"""Chat with a local SmolLM-135M ChatML checkpoint.
+
+Run python -m jaxpt.chat --help for options.
+"""
+
+import argparse
+import math
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from jaxpt.infer import generate_completions, generate, generate_chat
-from jaxpt.models import Mobile_LLM, MobileLLM_Config
-from jaxpt.models.mobile_llm import from_hf_pretrained
-from jaxpt.utils import count_params
-from jaxpt.checkpointers import load_checkpoint
-
-from transformers import AutoTokenizer
-
-import logging
+from jaxpt.infer import ContextLengthError, generate_chat
+from jaxpt.models import SmolLM, SmolLM_Config
 
 
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG)
+def run_chat(
+    model, tokenizer, *, temperature=0.2, top_k=50, max_new_tokens=256
+):
+    """Stream responses until the user exits or closes the input stream."""
+    history = None
+    key = jax.random.PRNGKey(1337)
+    print("Type /reset to clear history or /exit to quit.")
+    while True:
+        try:
+            question = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if question == "/exit":
+            return
+        if question == "/reset":
+            history = None
+            print("History cleared.")
+            continue
+        if not question:
+            continue
 
-# Prevent logs from being propagated to the root logger
-logger.propagate = False
-# Remove all existing handlers
-logger.handlers.clear()
-# Create a console handler
-console_handler = logging.StreamHandler()
-formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-console_handler.setFormatter(formatter)
-if not logger.handlers:
-    logger.addHandler(console_handler)
+        key, turn_key = jax.random.split(key)
+        try:
+            history = generate_chat(
+                model,
+                enc=tokenizer,
+                question=question,
+                x_prev=history,
+                format="chatml",
+                temperature=temperature,
+                top_k=top_k,
+                max_new_tokens=max_new_tokens,
+                key=turn_key,
+            )
+        except ContextLengthError:
+            print(
+                "Message too long for this conversation. Shorten it or use /reset."
+            )
+            continue
+        if history.shape[1] >= model.config.block_size:
+            print("Context full. Use /reset to start a new conversation.")
 
-device = "cpu"
 
-key = jax.random.PRNGKey(1337)
-rngs = nnx.Rngs(key)
-config = MobileLLM_Config(
-    name="mobile_llm_sft_webinstruct",
-    dtype=jnp.bfloat16,
-    vocab_size=49152,
-    n_embed=576,
-    n_head=9,
-    n_kv_head=3,
-    n_mlp_hidden=1536,
-    use_cache=False,
-    sdpa_implementation="cudnn" if device == "gpu" else "xla",
-)
-# nnx.display(config)
-# m = Mobile_LLM(config, rngs)
-# graphdef, rngstate, state = nnx.split(m, nnx.RngState, ...)
-# nnx.display(state)
-output_dir = Path().absolute() / "alpha_training_runs"
-m = load_checkpoint(
-    Mobile_LLM, output_dir, config, "run_20250521_pakugd", 9000, rngs
-)
-# m = from_hf_pretrained(config, rngs)
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Chat with a local SmolLM-135M ChatML checkpoint."
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="Path to an Orbax model checkpoint directory (checkpoint-STEP.pt)",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        default="HuggingFaceTB/SmolLM-135M",
+        help="Matching local tokenizer directory or Hugging Face ID (default: %(default)s)",
+    )
+    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--max-new-tokens", type=int, default=256)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.temperature) or args.temperature <= 0:
+        parser.error("--temperature must be positive and finite")
+    if args.top_k <= 0:
+        parser.error("--top-k must be positive")
+    if args.max_new_tokens <= 0:
+        parser.error("--max-new-tokens must be positive")
 
-graphdef, rngstate, state = nnx.split(m, nnx.RngState, ...)
-total_params = count_params(m)
+    checkpoint = args.checkpoint.expanduser().resolve()
+    if not checkpoint.is_dir():
+        parser.error(f"Checkpoint directory not found: {checkpoint}")
 
-logger.info(f"Parameter Count: {total_params:,}")
-# nnx.display(state)
+    from transformers import AutoTokenizer
 
-tokenizer = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-135M")
-
-try:
-    user_input = input("You: ")
-    logger.debug(f"User input received: {user_input}")
-    x = generate_chat(
-        m, enc=tokenizer, format="chatml", question=user_input, logger=logger
+    config = SmolLM_Config(
+        dtype=jnp.bfloat16, vocab_size=49152, use_cache=False
+    )
+    try:
+        model = SmolLM.from_checkpoint(checkpoint, nnx.Rngs(1337), config)
+    except FileNotFoundError as exc:
+        parser.error(f"Incomplete checkpoint at {checkpoint}: {exc}")
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+    run_chat(
+        model,
+        tokenizer,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        max_new_tokens=args.max_new_tokens,
     )
 
-    while True:
-        user_input = input("You: ")
-        x = generate_chat(
-            m,
-            x_prev=x,
-            enc=tokenizer,
-            format="chatml",
-            question=user_input,
-            logger=logger,
-        )
-except (EOFError, KeyboardInterrupt):
-    logger.info("Chat session ended by user.")
+
+if __name__ == "__main__":
+    main()

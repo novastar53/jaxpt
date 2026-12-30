@@ -163,6 +163,10 @@ def generate(
     )
 
 
+class ContextLengthError(ValueError):
+    """The current conversation cannot fit in the model's context window."""
+
+
 def generate_chat(
     model,
     x_prev=None,
@@ -225,7 +229,9 @@ def generate_chat(
     if block_size is not None:
         remaining = block_size - x.shape[1] - len(closing)
         if remaining < 0:
-            raise ValueError("Chat history and prompt exceed model block_size")
+            raise ContextLengthError(
+                "Chat history and prompt exceed model block_size"
+            )
         max_new_tokens = min(max_new_tokens, remaining)
 
     # Delay printing only the suffix that could still become a stop sequence.

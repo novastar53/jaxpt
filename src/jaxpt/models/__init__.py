@@ -26,7 +26,6 @@ __all__ = [
     "GLUGPTConfig",
     "NoPE_GPTConfig",
     "RoPE_GPTConfig",
-    "MobileLLM_Config",
     "GPT",
     "GLUGPT",
     "NoPE_GPT",
