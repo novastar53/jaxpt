@@ -15,7 +15,7 @@ import optax
 from flax import nnx
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-from jaxpt.checkpointers import save_checkpoint
+from jaxpt.checkpointers import TrainingCheckpoints
 from jaxpt.dataloaders import DataLoader
 from jaxpt.models import Tiny_MoE, Tiny_MoE_Config
 from jaxpt.utils import (
@@ -171,6 +171,9 @@ def main():
     with mesh:
         data_sharding = NamedSharding(mesh, PartitionSpec("devices"))
         m.train(add_noise=False, load_balance_loss=True, z_loss=True)
+        checkpoints = TrainingCheckpoints(
+            m, optimizer, output_dir, run_dirname, trconf.checkpoint_interval,
+        )
         try:
             while optimizer.step.value.item() < trconf.max_steps:
                 step = optimizer.step.value.item()
@@ -224,12 +227,11 @@ def main():
                     start = time.time()
                 if step > 0 and step % trconf.eval_interval == 0:
                     logger.info("Evaluation TBD")
-                if step > 0 and step % trconf.checkpoint_interval == 0:
-                    logger.info(f"Saving checkpoint at step {step}")
-                    save_checkpoint(m, output_dir, run_dirname, step)
+                checkpoints.save()
         except KeyboardInterrupt:
             logger.info("Received KeyboardInterrupt. Exiting...")
         finally:
+            checkpoints.save(final=True)
             plt.figure(figsize=(7, 5))
             plt.plot(
                 [x[0] for x in train_losses],
@@ -246,9 +248,6 @@ def main():
                 transparent=True,
             )
 
-            save_checkpoint(
-                m, output_dir, run_dirname, optimizer.step.value.item()
-            )
             logger.info("Done.")
 
 

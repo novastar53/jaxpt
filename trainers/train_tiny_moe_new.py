@@ -118,7 +118,7 @@ mesh = jax.sharding.Mesh(jax.devices(), ["devices"])
 
 from datetime import datetime
 
-from jaxpt.checkpointers import save_checkpoint, load_checkpoint, load_checkpoint_from_gcloud
+from jaxpt.checkpointers import TrainingCheckpoints, load_checkpoint, load_checkpoint_from_gcloud
 from jaxpt.utils import generate_readable_code
 
 if platform == "cuda":
@@ -186,7 +186,7 @@ with mesh:
 
 
 
-from jaxpt.checkpointers import save_optimizer_state, load_optimizer_state
+from jaxpt.checkpointers import load_optimizer_state
 import dataclasses
 
 import optax
@@ -327,6 +327,9 @@ def train_step(model, optimizer, batch, target):
 with mesh:
   data_sharding = NamedSharding(mesh, PartitionSpec("devices",))
   m.train(add_noise=False, load_balance_loss=True, z_loss=True)
+  checkpoints = TrainingCheckpoints(
+    m, optimizer, output_dir, run_dirname, trconf.checkpoint_interval,
+  )
   try:
     while optimizer.step.value.item() < trconf.max_steps:
       step = optimizer.step.value.item()
@@ -360,12 +363,11 @@ with mesh:
         start = time.time()
       if step > 0 and step % trconf.eval_interval == 0:
         logger.info("Evaluation TBD")
-      if step > 0 and step % trconf.checkpoint_interval == 0:
-        logger.info(f"Saving checkpoint at step {step}")
-        save_checkpoint(m, output_dir, run_dirname, step)
+      checkpoints.save()
   except KeyboardInterrupt:
       logger.info("Received KeyboardInterrupt. Exiting...")
   finally:
+    checkpoints.save(final=True)
     plt.figure(figsize=(7, 5))
     plt.plot([x[0] for x in train_losses], [x[1] for x in train_losses], label="train loss")
     plt.yticks(ticks=np.arange(0, 12, 0.5))
@@ -373,5 +375,4 @@ with mesh:
     plt.legend()
     plt.savefig(log_dir / f"{run_dirname}.png", dpi=300, bbox_inches="tight", transparent=True)
 
-    save_checkpoint(m, output_dir, run_dirname, optimizer.step.value.item())
     logger.info("Done.")

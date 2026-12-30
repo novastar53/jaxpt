@@ -114,7 +114,7 @@ from datetime import datetime
 import random
 import string
 
-from jaxpt.checkpointers import save_checkpoint, load_checkpoint, load_checkpoint_from_gcloud
+from jaxpt.checkpointers import TrainingCheckpoints, load_checkpoint, load_checkpoint_from_gcloud
 
 def generate_random_code(length=6):
     return ''.join(random.choices(string.ascii_lowercase, k=length))
@@ -192,7 +192,7 @@ with mesh:
 
 # In[ ]:
 
-from jaxpt.checkpointers import save_optimizer_state, load_optimizer_state
+from jaxpt.checkpointers import load_optimizer_state
 import dataclasses
 
 import optax
@@ -316,7 +316,6 @@ print(f"Log directory: {log_dir}")
 
 train_losses = []
 append_to_csv(log_dir / f"{run_dirname}_train.csv", ["step", "lr", "loss", "time", "tokens_processed", "tokens_per_sec"])
-step = 0
 start = False
 
 
@@ -346,8 +345,13 @@ def train_step(model, optimizer, batch, target):
 with mesh:
   data_sharding = NamedSharding(mesh, PartitionSpec("devices",))
   m.train(add_noise=True, load_balance_loss=True, z_loss=False)
+  checkpoints = TrainingCheckpoints(
+    m, optimizer, output_dir, run_dirname, trconf.checkpoint_interval,
+    optimizer_on_exit=True,
+  )
   try:
-    while step < trconf.max_steps:
+    while optimizer.step.value.item() < trconf.max_steps:
+      step = optimizer.step.value.item()
       batch, target = train_dl()
       batch = jax.device_put(batch.squeeze(axis=0), data_sharding)
       target = jax.device_put(target.squeeze(axis=0), data_sharding)
@@ -375,12 +379,11 @@ with mesh:
               f"tokens processed: {tokens_processed:,} | "
               f"tok/sec: {tokens_per_sec:,.2f}", end="\r")
         start = time.time()
-      if step % trconf.eval_interval == 0:
-        save_checkpoint(m, output_dir, run_dirname, step)
-      step += 1
+      checkpoints.save()
   except KeyboardInterrupt:
       print("Received KeyboardInterrupt. Exiting...")
   finally:
+    checkpoints.save(final=True)
     plt.figure(figsize=(7, 5))
     plt.plot([x[0] for x in train_losses], [x[1] for x in train_losses], label="train loss")
     plt.yticks(ticks=np.arange(0, 12, 0.5))
@@ -388,6 +391,4 @@ with mesh:
     plt.legend()
     plt.savefig(log_dir / f"{run_dirname}.png", dpi=300, bbox_inches="tight", transparent=True)
 
-    save_checkpoint(m, output_dir, run_dirname, step)
-    save_optimizer_state(output_dir, run_dirname, config, optimizer)
     print("Done.")

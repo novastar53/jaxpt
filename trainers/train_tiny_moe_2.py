@@ -43,7 +43,7 @@ from jaxpt.utils import (
     create_sharded_model,
     append_to_csv,
 )
-from jaxpt.checkpointers import save_checkpoint, save_optimizer_state
+from jaxpt.checkpointers import TrainingCheckpoints
 
 logger.info(f"Jax Version: {jax.__version__}")
 logger.info(f"Flax Version: {flax.__version__}")
@@ -325,6 +325,11 @@ with mesh:
         ),
     )
     m.train(add_noise=False, load_balance_loss=True, z_loss=True)
+    checkpoints = TrainingCheckpoints(
+        m, optimizer, output_dir, run_name, trconf.checkpoint_interval,
+        checkpoint_model=trconf.checkpoint_model,
+        checkpoint_optimizer=trconf.checkpoint_optimizer,
+    )
     try:
         while optimizer.step.value.item() < trconf.max_steps:
             step = optimizer.step.value.item()
@@ -395,23 +400,11 @@ with mesh:
                     log_dir / f"{run_name}_val.csv",
                     [step, val_loss, val_logits_loss],
                 )
-            if (
-                trconf.checkpoint_model
-                and step > 0
-                and step % trconf.checkpoint_interval == 0
-            ):
-                logger.info(f"Saving model checkpoint at step {step}")
-                save_checkpoint(m, output_dir, run_name, step)
-            if (
-                trconf.checkpoint_optimizer
-                and step > 0
-                and step % trconf.checkpoint_interval == 0
-            ):
-                logger.info(f"Saving optimizer checkpoint at step {step}")
-                save_optimizer_state(output_dir, run_name, config, optimizer)
+            checkpoints.save()
     except KeyboardInterrupt:
         logger.warning("Received KeyboardInterrupt. Exiting...")
     finally:
+        checkpoints.save(final=True)
         plt.figure(figsize=(7, 5))
         plt.plot(
             [x[0] for x in train_losses],
@@ -427,10 +420,4 @@ with mesh:
             bbox_inches="tight",
             transparent=True,
         )
-        if trconf.checkpoint_model:
-            save_checkpoint(
-                m, output_dir, run_name, optimizer.step.value.item()
-            )
-        if trconf.checkpoint_optimizer:
-            save_optimizer_state(output_dir, run_name, config, optimizer)
         logger.info("Training completed.")

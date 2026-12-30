@@ -5,6 +5,43 @@ import orbax.checkpoint as ocp
 from google.cloud import storage
 
 
+class TrainingCheckpoints:
+    """Save each enabled checkpoint once per completed optimizer step."""
+
+    def __init__(
+        self, model, optimizer, output_dir, run_name, interval, *,
+        checkpoint_model=True, checkpoint_optimizer=False, optimizer_on_exit=False,
+    ):
+        if interval <= 0:
+            raise ValueError("Checkpoint interval must be positive")
+        self.model = model
+        self.optimizer = optimizer
+        self.output_dir = output_dir
+        self.run_name = run_name
+        self.interval = interval
+        self.checkpoint_model = checkpoint_model
+        self.checkpoint_optimizer = checkpoint_optimizer
+        self.optimizer_on_exit = optimizer_on_exit
+        # A fresh or resumed run has nothing new to save until the first update.
+        self.last_model_step = self.last_optimizer_step = optimizer.step.value.item()
+
+    def save(self, *, final=False):
+        step = self.optimizer.step.value.item()
+        if not final and step % self.interval:
+            return
+
+        if self.checkpoint_model and step > self.last_model_step:
+            save_checkpoint(self.model, self.output_dir, self.run_name, step)
+            self.last_model_step = step
+
+        save_optimizer = self.checkpoint_optimizer or (final and self.optimizer_on_exit)
+        if save_optimizer and step > self.last_optimizer_step:
+            save_optimizer_state(
+                self.output_dir, self.run_name, self.model.config, self.optimizer
+            )
+            self.last_optimizer_step = step
+
+
 def save_checkpoint(m, output_dir, run_dirname, step):
     checkpoint_dirpath = (
         output_dir / m.config.name / "checkpoints" / run_dirname
