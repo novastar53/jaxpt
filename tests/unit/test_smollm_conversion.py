@@ -12,6 +12,23 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jaxpt.models import smol_lm as sm
 
 
+def test_default_config_matches_smollm_135m():
+    from transformers import LlamaConfig
+
+    # HuggingFaceTB/SmolLM-135M config.json, without downloading model weights.
+    pretrained = LlamaConfig(
+        vocab_size=49152,
+        hidden_size=576,
+        intermediate_size=1536,
+        num_hidden_layers=30,
+        num_attention_heads=9,
+        num_key_value_heads=3,
+        rms_norm_eps=1e-5,
+        tie_word_embeddings=True,
+    )
+    sm._validate_hf_config(sm.SmolLM_Config(), pretrained)
+
+
 @pytest.fixture
 def config():
     return sm.SmolLM_Config(
