@@ -147,6 +147,29 @@ start pos:      {start_shard_pos}
         pass
 
 
+def _load_numpy_shard(source) -> np.ndarray:
+    """Read plain NPY or an NPZ from FineWeb or older preprocessing scripts."""
+    data = np.load(source, allow_pickle=False)
+    if isinstance(data, np.ndarray):
+        return data
+    with data as archive:
+        for key in ("tokens", "arr_0"):
+            if key in archive.files:
+                return archive[key]
+        raise ValueError("Expected a pretraining NPZ array named 'tokens' or 'arr_0'")
+
+
+def _pretraining_shards(names, label):
+    shards = sorted(
+        name for name in names
+        if name.endswith((".npy", ".npz", ".bin"))
+        and (label is None or label in name)
+    )
+    if not shards:
+        raise FileNotFoundError(f"No pretraining shards found for label {label!r}")
+    return shards
+
+
 class DataLoader(BaseDataLoader):
     def __init__(
         self,
@@ -173,12 +196,10 @@ class DataLoader(BaseDataLoader):
     def _list_shards(self, label):
         if not os.path.exists(self.dirpath):
             raise FileNotFoundError(f"Directory not found: {self.dirpath}")
-        shards = os.listdir(self.dirpath)
-        logger.info(f"Found {len(shards)} files in {self.dirpath}")
-        if label is not None:
-            shards = [s for s in shards if label in s]
-            logger.info(f"After filtering with label '{label}': {len(shards)} shards")
-        return shards
+        with os.scandir(self.dirpath) as entries:
+            return _pretraining_shards(
+                (entry.name for entry in entries if entry.is_file()), label
+            )
 
     def _load_shard(self):
         if self.cur_shard >= len(self.shards):
@@ -189,9 +210,7 @@ class DataLoader(BaseDataLoader):
         if shard.endswith(".bin"):
             tokens = load_bin_shard(shard_path)
         else:
-            tokens = np.load(shard_path)
-            if not isinstance(tokens, np.ndarray):
-                tokens = tokens["arr_0"]
+            tokens = _load_numpy_shard(shard_path)
 
         self.shard_size = len(tokens)
         return tokens
@@ -232,9 +251,7 @@ class CloudDataLoader(BaseDataLoader):
 
     def _list_shards(self, label):
         blobs = self.bucket.list_blobs(prefix=self.bucket_prefix)
-        return [
-            blob.name for blob in blobs if (label is None or label in blob.name)
-        ]
+        return _pretraining_shards((blob.name for blob in blobs), label)
 
     def _load_shard(self):
         from io import BytesIO
@@ -255,9 +272,7 @@ class CloudDataLoader(BaseDataLoader):
                 dtype=np.uint16,
             )
         else:
-            tokens = np.load(BytesIO(data))
-            if not isinstance(tokens, np.ndarray):
-                tokens = tokens["arr_0"]
+            tokens = _load_numpy_shard(BytesIO(data))
 
         self.shard_size = len(tokens)
         return tokens
