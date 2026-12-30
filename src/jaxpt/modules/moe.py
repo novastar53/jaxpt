@@ -185,8 +185,8 @@ class MOE(nnx.Module):
         spec = self.config.expert_partition_spec
         gate_logits = self.router_gate(x) # B, T, n_experts
         if self.z_loss:
-            z_loss = jnp.sum(jnp.square(jnp.log(jnp.sum(jnp.exp(gate_logits), axis=-1)))) / (B * T)
-            output["z_loss"] = z_loss
+            log_z = jax.nn.logsumexp(gate_logits.astype(jnp.float32), axis=-1)
+            output["z_loss"] = jnp.mean(jnp.square(log_z))
         if self.add_noise:
             noise = jax.random.uniform(self.gate_noise_rngstream(), gate_logits.shape,
                                        self.config.dtype, 1-1e-2, 1+1e-2)

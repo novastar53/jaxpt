@@ -16,7 +16,7 @@ from jaxpt.models import (
 from jaxpt.modules.moe import MOE
 
 
-def make_router(*, priority=False, top_k=2):
+def make_router(*, priority=False, top_k=2, dtype=jnp.float32):
     config = Tiny_MoE_2_Config(
         n_embed=4,
         n_mlp_hidden=8,
@@ -25,9 +25,32 @@ def make_router(*, priority=False, top_k=2):
         top_k=top_k,
         load_factor=1.0,
         expert_weight_priority=priority,
-        dtype=jnp.float32,
+        dtype=dtype,
     )
     return MOE(config, nnx.Rngs(0))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("shift", [0, 100, -100])
+def test_router_z_loss_and_gradients(dtype, shift):
+    # An identity gate lets us shift every logit into overflow or underflow.
+    x = jnp.array([[[1, 0, -1, 2], [0, 0, 1, 0]]], dtype=dtype) + shift
+    with Mesh(jax.devices()[:1], ("devices",)):
+        router = make_router(dtype=dtype)
+        router.z_loss = True
+        router.router_gate.kernel.value = jnp.eye(4)
+        loss, grad = jax.value_and_grad(lambda inputs: router(inputs)["z_loss"])(x)
+
+    logits = np.asarray(x, dtype=np.float64)
+    log_z = np.logaddexp.reduce(logits, axis=-1, keepdims=True)
+    expected_grad = 2 * log_z * np.exp(logits - log_z) / log_z.size
+    assert loss.dtype == jnp.float32
+    assert jnp.isfinite(loss) and jnp.isfinite(grad).all()
+    np.testing.assert_allclose(loss, np.mean(log_z**2), rtol=1e-6)
+    np.testing.assert_allclose(
+        grad.astype(jnp.float32), expected_grad,
+        rtol=5e-3 if dtype == jnp.bfloat16 else 1e-5,
+    )
 
 
 def load_balance_loss(top_k, probabilities):
