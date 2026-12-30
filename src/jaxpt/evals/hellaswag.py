@@ -48,10 +48,38 @@ def _predict(model: GPT, tokens, mask):
     return _ending_losses(model, tokens, mask).argmin(axis=-1)
 
 
+# Lengths chosen from GPT-2 tokenized validation batches of eight questions.
+DEFAULT_BUCKETS = (64, 80, 96, 128, 136, 144, 176)
+
+
+def _bucket_length(length, buckets, context_limit):
+    if context_limit is not None and length > context_limit:
+        raise ValueError(
+            f"Sequence length {length} exceeds model context {context_limit}"
+        )
+    # Extend beyond the observed validation lengths without truncating an ending.
+    padded = next(
+        (size for size in buckets if size >= length), ((length + 15) // 16) * 16
+    )
+    return min(padded, context_limit) if context_limit is not None else padded
+
+
 class HellaSwag:
-    def __init__(self, model, batch_size=8):
+    def __init__(self, model, batch_size=8, *, buckets=DEFAULT_BUCKETS):
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        self.buckets = tuple(buckets)
+        if (
+            not self.buckets
+            or any(not isinstance(n, int) or n <= 0 for n in self.buckets)
+            or self.buckets != tuple(sorted(set(self.buckets)))
+        ):
+            raise ValueError(
+                "buckets must be strictly increasing positive integers"
+            )
+        self.context_limit = getattr(
+            getattr(model, "config", None), "block_size", None
+        )
         _download_hellaswag()
         self.file = open(
             os.path.join(DATA_CACHE_DIR, "hellaswag_val.jsonl"), "r"
@@ -78,61 +106,36 @@ class HellaSwag:
             self.file.close()
             raise StopIteration
 
-        # Process all examples in the batch
-        batch_tokens, batch_masks, batch_labels = [], [], []
+        encoded = []
+        longest = 0
         for example in examples:
-            tokens, mask, label = self.__process_example(example)
-            batch_tokens.append(tokens)
-            batch_masks.append(mask)
-            batch_labels.append(label)
+            prompt = self.tokenizer.encode(example["ctx"])
+            endings = [
+                self.tokenizer.encode(" " + text) for text in example["endings"]
+            ]
+            longest = max(longest, len(prompt) + max(map(len, endings)))
+            encoded.append((prompt, endings))
 
-        # Pad tokens and masks to the same shape for batching
-        # Each tokens/mask is (num_endings, seq_len), batch_tokens is list of (num_endings, seq_len)
-        # Find max num_endings and max seq_len in the batch
-        max_num_endings = max(t.shape[0] for t in batch_tokens)
-        max_seq_len = max(t.shape[1] for t in batch_tokens)
-        batch_size = len(batch_tokens)
+        length = _bucket_length(longest, self.buckets, self.context_limit)
+        choices = max(len(endings) for _, endings in encoded)
+        shape = (self.batch_size, choices, length)
+        tokens = np.zeros(shape, dtype=np.int32)
+        mask = np.zeros(shape, dtype=np.bool_)
+        for i, (prompt, endings) in enumerate(encoded):
+            start = len(prompt)
+            tokens[i, : len(endings), :start] = prompt
+            for j, ending in enumerate(endings):
+                stop = start + len(ending)
+                tokens[i, j, start:stop] = ending
+                mask[i, j, start:stop] = True
 
-        tokens_batch = jnp.zeros(
-            (batch_size, max_num_endings, max_seq_len), dtype=jnp.int32
+        # JAX transfers the completed host arrays at the JIT boundary.
+        predictions = _predict(self.model, tokens, mask)
+        return (
+            examples,
+            predictions[: len(examples)],
+            [e["label"] for e in examples],
         )
-        masks_batch = jnp.zeros((batch_size, max_num_endings, max_seq_len))
-        for i, (t, m) in enumerate(zip(batch_tokens, batch_masks, strict=True)):
-            n_end, seq_len = t.shape
-            tokens_batch = tokens_batch.at[i, :n_end, :seq_len].set(t)
-            masks_batch = masks_batch.at[i, :n_end, :seq_len].set(m)
-
-        # batch_labels is a list of ints
-        preds = _predict(self.model, tokens_batch, masks_batch)
-
-        return examples, preds, batch_labels
-
-    def __process_example(self, example):
-        prompt = example["ctx"]
-        endings = example["endings"]
-        label = example["label"]
-        prompt_tokens = self.tokenizer.encode(prompt)
-        ending_tokens = [
-            self.tokenizer.encode(" " + ending) for ending in endings
-        ]
-
-        len_prompt = len(prompt_tokens)
-        max_ending_len = max(len(ending) for ending in ending_tokens)
-        mask = jnp.zeros((len(endings), len_prompt + max_ending_len))
-        tokens = jnp.zeros(
-            (len(endings), len_prompt + max_ending_len), dtype=jnp.int32
-        )
-        for i in range(len(endings)):
-            len_tokens = len(prompt_tokens) + len(ending_tokens[i])
-            tokens = tokens.at[i, :len_tokens].set(
-                prompt_tokens + ending_tokens[i]
-            )
-            mask = mask.at[i, :len_tokens].set(jnp.ones(len_tokens))
-            mask = mask.at[i, : len(prompt_tokens)].set(
-                jnp.zeros(len(prompt_tokens))
-            )
-
-        return tokens, mask, label
 
     def __len__(self):
         return (self.num_examples + self.batch_size - 1) // self.batch_size

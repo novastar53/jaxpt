@@ -127,3 +127,76 @@ def test_batched_gpt_matches_independent_unpadded_scores(questions):
     np.testing.assert_allclose(
         hs._ending_losses(model, tokens, mask), expected[:2], rtol=1e-5
     )
+
+
+@pytest.mark.parametrize(
+    "length, expected",
+    [
+        (1, 64),
+        (64, 64),
+        (65, 80),
+        (128, 128),
+        (129, 136),
+        (137, 144),
+        (145, 176),
+        (177, 192),
+    ],
+)
+def test_default_bucket_boundaries(length, expected):
+    assert hs._bucket_length(length, hs.DEFAULT_BUCKETS, 192) == expected
+
+
+def test_buckets_respect_model_context():
+    assert hs._bucket_length(7, (4, 16), 8) == 8
+    assert hs._bucket_length(17, (4, 16), 20) == 20
+    with pytest.raises(ValueError, match="context"):
+        hs._bucket_length(21, (4, 16), 20)
+
+
+def test_numpy_batches_pad_short_batch_without_counting_dummy_rows(
+    questions, monkeypatch
+):
+    batches = []
+
+    def capture(model, tokens, mask):
+        assert isinstance(tokens, np.ndarray) and isinstance(mask, np.ndarray)
+        assert tokens.dtype == np.int32 and mask.dtype == np.bool_
+        batches.append((tokens, mask))
+        return jnp.array([0, 1])
+
+    monkeypatch.setattr(hs, "_predict", capture)
+    result = list(hs.HellaSwag(Bigram(), batch_size=2, buckets=(4, 8)))
+    assert [x.shape for x, _ in batches] == [(2, 4, 8), (2, 4, 4)]
+    assert not batches[1][1][1].any()
+    assert not batches[1][0][1].any()
+    np.testing.assert_array_equal(batches[0][1][0, 1], [0, 0, 1, 1, 1, 0, 0, 0])
+    assert [q for rows, _, _ in result for q in rows] == questions
+    assert [p.tolist() for _, p, _ in result] == [[0, 1], [0]]
+    assert [labels for _, _, labels in result] == [[1, 3], [2]]
+
+
+def test_bucketing_preserves_scores_and_bounds_shapes(questions, monkeypatch):
+    predict = hs._predict
+    shapes = set()
+
+    def check(model, tokens, mask):
+        shapes.add(tokens.shape)
+        valid_length = np.flatnonzero(mask.any(axis=(0, 1)))[-1] + 1
+        scores = hs._ending_losses(
+            model, jnp.asarray(tokens), jnp.asarray(mask)
+        )
+        unpadded = hs._ending_losses(
+            model,
+            jnp.asarray(tokens[:, :, :valid_length]),
+            jnp.asarray(mask[:, :, :valid_length]),
+        )
+        np.testing.assert_allclose(scores, unpadded, rtol=1e-6)
+        return predict(model, tokens, mask)
+
+    monkeypatch.setattr(hs, "_predict", check)
+    preds = [
+        int(p[0])
+        for _, p, _ in hs.HellaSwag(Bigram(), batch_size=1, buckets=(4, 8))
+    ]
+    assert preds == [1, 3, 0]
+    assert shapes == {(1, 4, 4), (1, 4, 8)}
