@@ -49,6 +49,7 @@ def cloud(monkeypatch, tmp_path):
         client=client,
         listing=client.return_value.list_blobs,
         model=model,
+        config=config,
         target=target,
         load=load,
     )
@@ -69,6 +70,20 @@ def remote(cloud, tmp_path):
     }
     cloud.listing.return_value = objects.values()
     return objects
+
+
+def test_destination_mesh_reaches_local_and_cloud_loaders(cloud, remote, tmp_path):
+    mesh = object()
+    cp.load_checkpoint(cloud.model, tmp_path, cloud.config, "run", 2, None, mesh=mesh)
+    assert cloud.model.from_checkpoint.call_args.kwargs == {"mesh": mesh}
+    # Exercise both the initial download and the subsequent local cache hit.
+    for _ in range(2):
+        cp.load_checkpoint_from_gcloud(
+            cloud.model, cloud.config, tmp_path, "bucket", "run", 2, None, mesh=mesh
+        )
+        assert cloud.model.from_checkpoint.call_args.kwargs == {"mesh": mesh}
+    assert cloud.model.from_checkpoint.call_count == 3
+    cloud.listing.assert_called_once()
 
 
 def test_local_hit_never_contacts_gcs(cloud):

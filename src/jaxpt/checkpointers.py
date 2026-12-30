@@ -60,7 +60,7 @@ def save_checkpoint(m, output_dir, run_dirname, step):
     m.save_checkpoint(checkpoint_path)
 
 
-def load_checkpoint(model, output_dir, config, run_dirname, step, rngs):
+def load_checkpoint(model, output_dir, config, run_dirname, step, rngs, *, mesh=None):
     checkpoint_path = (
         output_dir
         / config.name
@@ -68,8 +68,8 @@ def load_checkpoint(model, output_dir, config, run_dirname, step, rngs):
         / run_dirname
         / f"checkpoint-{step}.pt"
     )
-    m = model.from_checkpoint(checkpoint_path, rngs, config)
-    return m
+    kwargs = {} if mesh is None else {"mesh": mesh}
+    return model.from_checkpoint(checkpoint_path, rngs, config, **kwargs)
 
 
 def _checkpoint_manifest(blobs, prefix):
@@ -153,7 +153,7 @@ def _publish_checkpoint(source, target):
 
 
 def load_checkpoint_from_gcloud(
-    model, config, output_dir, bucket_name, run_dirname, step, rngs
+    model, config, output_dir, bucket_name, run_dirname, step, rngs, *, mesh=None
 ):
     """Restore locally, fetching from GCS only when the checkpoint is absent."""
     if not output_dir or not re.fullmatch(r"[0-9]+", str(step)):
@@ -175,6 +175,7 @@ def load_checkpoint_from_gcloud(
     relative = Path(
         config.name, "checkpoints", run_dirname, f"checkpoint-{step}.pt"
     )
+    kwargs = {} if mesh is None else {"mesh": mesh}
     target = root / relative
     if target.resolve() != target:
         raise ValueError(f"Symlink in checkpoint path: {target}")
@@ -183,7 +184,7 @@ def load_checkpoint_from_gcloud(
     except FileNotFoundError:
         pass
     else:
-        return model.from_checkpoint(target, rngs, config)
+        return model.from_checkpoint(target, rngs, config, **kwargs)
 
     prefix = relative.as_posix() + "/"
     if not bucket_name:
@@ -205,7 +206,7 @@ def load_checkpoint_from_gcloud(
         staged = Path(tmp) / target.name
         for name, blob in files.items():
             _download_verified(blob, staged / name)
-        restored = model.from_checkpoint(staged, rngs, config)
+        restored = model.from_checkpoint(staged, rngs, config, **kwargs)
         _publish_checkpoint(staged, target)
         return restored
 

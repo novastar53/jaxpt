@@ -7,13 +7,13 @@ import flax.nnx as nnx
 import jax.numpy as jnp
 import orbax.checkpoint as ocp
 
+from jaxpt.models._checkpoint import restore_tiny_moe
 from jaxpt.modules.config import Config
 from jaxpt.modules.attention import GQ_Attention_w_RoPE
 from jaxpt.modules.mlp import GLU, MLP
 from jaxpt.modules.moe import SoftMOE
 from jaxpt.modules.position import (
     calc_rope_omega_llama,
-    refresh_llama_rope,
     calc_rope_omega_classic,
     RoPE_Llama,
     RoPE_Classic,
@@ -205,28 +205,11 @@ class Tiny_MoE_3(nnx.Module):
         config: Optional[Tiny_MoE_3_Config] = None,
         sharding: Optional[jax.sharding.NamedSharding] = None,
         *,
+        mesh: jax.sharding.Mesh | None = None,
         use_checkpoint_rope: bool = False,
     ):
-        """Rebuild float32 phases unless the saved RoPE table is requested."""
-        default = jax.random.key(1337)
-        gate_noise = jax.random.key(42)
-        rngs = nnx.Rngs(default=default, gate_noise=gate_noise)
-        config = config if config else Tiny_MoE_3_Config()
-        abstract_model = nnx.eval_shape( 
-            lambda: Tiny_MoE_3(config=config, rngs=nnx.Rngs(default=default, gate_noise=gate_noise))
+        """Restore on one device or shard across the supplied destination mesh."""
+        return restore_tiny_moe(
+            Tiny_MoE_3, fpath, config or Tiny_MoE_3_Config(),
+            mesh=mesh, sharding=sharding, use_checkpoint_rope=use_checkpoint_rope,
         )
-        graphdef, rngstate, other_state = nnx.split(
-            abstract_model, nnx.RngState, ...
-        )
-        #pspecs = nnx.get_partition_spec(other_state)
-        #sharded_state = nnx.with_sharding_constraint(other_state, pspecs)
-        checkpointer = ocp.StandardCheckpointer()
-        other_state = checkpointer.restore(fpath, target=other_state)
-        model = nnx.merge(graphdef, rngstate, other_state)
-        if not use_checkpoint_rope:
-            refresh_llama_rope(model)
-        for i in range(len(model.h)):
-            if hasattr(model.h[i], "moe"):
-                #model.h[i].moe.gate_noise_rngstream = rngs["gate_noise"].fork()
-                model.h[i].moe.gate_noise_rngstream = rngs.gate_noise # TODO: Temporary fix for backward compatibility with jax 0.5.2
-        return model

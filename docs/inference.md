@@ -104,6 +104,32 @@ separate array for decoding and clears the caches again in `finally`. Keep
 one batch per model instance at a time. The reset code assumes SmolLM's
 `model.h[i].attn` layout.
 
+## Restore Tiny MoE on a different device count
+
+For Tiny MoE, Tiny MoE 2 and Tiny MoE 3, use the model configuration from
+training and the absolute path to the model checkpoint directory. On CPU,
+set `sdpa_implementation="xla"` if training used cuDNN. By default,
+`from_checkpoint(path, rngs, config)` loads all weights on the default
+device. To distribute them, pass the **destination** mesh explicitly.
+
+```python
+import jax
+from flax import nnx
+from jaxpt.models import Tiny_MoE_2
+
+mesh = jax.sharding.Mesh(jax.devices(), ("devices",))
+model = Tiny_MoE_2.from_checkpoint(path, nnx.Rngs(0), config, mesh=mesh)
+model.eval(add_noise=False)
+with mesh:
+    logits, _, _ = model(token_ids)
+```
+
+For the default expert partition, the number of experts must be divisible
+by the number of devices. Keep the mesh active during the forward pass.
+The local and GCS checkpoint loaders also accept `mesh=` for these models.
+The older `sharding=` argument supplies its mesh only. Each parameter uses
+its own partition specification. Pass only one of these arguments.
+
 ## Troubleshoot older notebooks
 
 The [Tiny MoE](../notebooks/eval_tiny_moe_kv_caching.ipynb) and
