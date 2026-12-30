@@ -257,9 +257,10 @@ class GQ_Attention(SelfAttentionBase):
             q, k, v, mask=mask
         )  # (B, T, n_head, C // n_head)
 
-        if self.config.use_cache is True : 
+        if self.config.use_cache:
             if self.key_cache is not None:
-                y = y[:, -1:, ...]
+                # Drop only the padded queries for previously cached tokens.
+                y = y[:, -x_T:, ...]
             self.key_cache = k[:, -self.config.block_size:, :] # truncate if bigger than block size
             self.value_cache = v[:, -self.config.block_size:, :]
 

@@ -128,8 +128,20 @@ class GQA_GPT(nnx.Module):
         )
 
     def __call__(self, idx):
-        B, T = idx.shape
-        pos = jnp.arange(0, T, dtype=jnp.uint16)
+        _, T = idx.shape
+        offset = 0
+        if self.config.use_cache and self.h:
+            cache = self.h[0].attn.key_cache
+            if cache is not None:
+                offset = cache.shape[1]
+
+        # Check before any layer appends to its cache.
+        if offset + T > self.config.block_size:
+            raise ValueError(
+                f"Sequence length {offset + T} exceeds model context "
+                f"limit {self.config.block_size}"
+            )
+        pos = jnp.arange(offset, offset + T, dtype=jnp.int32)
         pos_emb = self.wpe(pos)
         x = self.wte(idx)  # (B x T x C)
         x = x + pos_emb

@@ -163,7 +163,10 @@ def test_gq_attention_caching(rng_key):
     y2 = attn_cached(x2)
 
     assert y1.shape == (batch_size, 3, config.n_embed)
-    assert y2.shape == (batch_size, 1, config.n_embed)
+    assert y2.shape == x[:, 3:, :].shape
+    full = GQ_Attention(config=Attn_Config(use_cache=False), rngs=nnx.Rngs(default=0))
+    expected = full(x)
+    assert jnp.allclose(jnp.concatenate([y1, y2], axis=1), expected, atol=1e-6)
 
 
 def test_gq_attention_caching_with_mask(rng_key):
@@ -184,7 +187,10 @@ def test_gq_attention_caching_with_mask(rng_key):
     y2 = attn(x[:, 3:, :], mask=mask[:, 3:])
 
     assert y1.shape == (batch_size, 3, config.n_embed)
-    assert y2.shape == (batch_size, 1, config.n_embed)
+    assert y2.shape == x[:, 3:, :].shape
+    full = GQ_Attention(config=Attn_Config(use_cache=False), rngs=nnx.Rngs(default=0))
+    expected = full(x, mask=mask)
+    assert jnp.allclose(jnp.concatenate([y1, y2], axis=1), expected, atol=1e-6)
 
 
 def test_causal_self_attention_rope(rng_key):
