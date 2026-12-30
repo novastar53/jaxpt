@@ -387,18 +387,20 @@ with mesh:
                     f"tokens processed: {tokens_processed:,}"
                 )
                 start = time.time()
-            if trconf.val and step > 0 and step % trconf.val_interval == 0:
-                logger.info(f"Running validation at step {step}...")
+            # Validation evaluates the updated weights saved by TrainingCheckpoints.
+            completed_step = optimizer.step.value.item()
+            if trconf.val and completed_step % trconf.val_interval == 0:
+                logger.info(f"Running validation at step {completed_step}...")
                 val_loss, val_logits_loss = run_validation(
                     m, val_dl, data_sharding, num_batches=trconf.val_batches
                 )
                 logger.info(
-                    f"Validation | step: {step} | loss: {val_loss:.4f} | "
+                    f"Validation | step: {completed_step} | loss: {val_loss:.4f} | "
                     f"logits loss: {val_logits_loss:.4f}"
                 )
                 append_to_csv(
                     log_dir / f"{run_name}_val.csv",
-                    [step, val_loss, val_logits_loss],
+                    [completed_step, val_loss, val_logits_loss],
                 )
             checkpoints.save()
     except KeyboardInterrupt:
