@@ -170,50 +170,99 @@ def generate_chat(
     system_prompt="You are a helpful assistant.",
     question="What is photosynthesis?",
     format: Literal["chatml", "completion"] = "completion",
-    stop_tokens=("<|im_end|>", "<|im_end|>"),
+    stop_tokens=("<|im_end|>",),
     temperature=0.2,
     top_k=50,
     key=None,
     logger=logger,
+    max_new_tokens=256,
 ):
-    stop_tokens = set([enc.encode(s)[0] for s in stop_tokens])
+    """Stream one answer and return (1, T) history for the next turn.
 
+    The sampling budget includes stop tokens. ChatML reserves context space
+    for the assistant's closing delimiter, which is never printed.
+    """
     if enc is None:
         enc = tiktoken.get_encoding("gpt2")
     if key is None:
         key = jax.random.PRNGKey(1337)
+    if max_new_tokens < 0:
+        raise ValueError("max_new_tokens must be nonnegative")
 
-    match format:
-        case "chatml":
-            x = format_as_gpt4_chatml_and_tokenize(
-                tokenizer=enc,
-                system_prompt=system_prompt,
-                question=question,
-                start=(x_prev is None),
-                logger=logger,
-            )
-        case "completion" | _:
-            x = jnp.array(enc.encode(question))
+    def encode_marker(text):
+        if isinstance(enc, tiktoken.Encoding):
+            return enc.encode(text, allowed_special="all")
+        if hasattr(enc, "all_special_ids"):
+            return enc.encode(text, add_special_tokens=False)
+        return enc.encode(text)
 
-    x = x[None, ...]
+    stops = {tuple(encode_marker(s)) for s in stop_tokens}
+    stops.discard(())
+    for attr in ("eos_token_id", "eot_token"):
+        token = getattr(enc, attr, None)
+        if token is not None:
+            stops.add((token,))
+    prefixes = {s[:i] for s in stops for i in range(1, len(s))}
+
+    closing = []
+    if format == "chatml":
+        prompt = format_as_gpt4_chatml_and_tokenize(
+            tokenizer=enc,
+            system_prompt=system_prompt,
+            question=question,
+            start=x_prev is None,
+            logger=logger,
+        )
+        closing = encode_marker("<|im_end|>\n")
+    else:
+        prompt = enc.encode(question)
+
+    x = jnp.asarray(prompt, dtype=jnp.int32)[None, :]
     if x_prev is not None:
-        x = jnp.concatenate((x_prev, x), axis=1)  # (B, T+1)#
-    logger.debug(f"Context length: {x.shape[1]}")
-    print("Model: ", end="")
+        x = jnp.concatenate((x_prev, x), axis=1)
+    logger.debug("Context length: %d", x.shape[1])
+    block_size = getattr(getattr(model, "config", None), "block_size", None)
+    if block_size is not None:
+        remaining = block_size - x.shape[1] - len(closing)
+        if remaining < 0:
+            raise ValueError("Chat history and prompt exceed model block_size")
+        max_new_tokens = min(max_new_tokens, remaining)
+
+    # Delay printing only the suffix that could still become a stop sequence.
+    pending = ()
+    undecoded = []
+    stops = sorted(stops, key=len, reverse=True)
+    print("Model: ", end="", flush=True)
     try:
-        while True:
+        for _ in range(max_new_tokens):
             logits = model(x)[:, -1, :] / temperature
-            key, subkey = jax.random.split(key)
-            x_next, key = top_k_sampling(logits, subkey, k=top_k)
-            if int(x_next[0]) in stop_tokens:
+            x_next, key = top_k_sampling(
+                logits, key, k=min(top_k, logits.shape[-1])
+            )
+            x = jnp.concatenate((x, x_next), axis=1)
+            pending += (int(x_next[0, 0]),)
+            match = next((s for s in stops if pending[-len(s) :] == s), None)
+            if match:
+                x = x[:, : -len(match)]
+                pending = pending[: -len(match)]
                 break
-            decoded = enc.decode(x_next)
-            print(decoded, end="")
-            sys.stdout.flush()
-            x_next = x_next[..., None]
-            x = jnp.concatenate((x, x_next), axis=1)  # (B, T+1)#
+            while pending and pending not in prefixes:
+                undecoded.append(pending[0])
+                pending = pending[1:]
+            if undecoded:
+                # Byte-level tokenizers can split one UTF-8 character across tokens.
+                text = enc.decode(undecoded)
+                if not text.endswith("\ufffd"):
+                    print(text, end="", flush=True)
+                    undecoded.clear()
     except KeyboardInterrupt:
         pass
-    finally:
-        print("\n")
+    undecoded.extend(pending)
+    if undecoded:
+        print(enc.decode(undecoded), end="")
+    print("\n")
+    if closing:
+        x = jnp.concatenate(
+            (x, jnp.asarray(closing, dtype=x.dtype)[None, :]), axis=1
+        )
     return x
