@@ -118,7 +118,7 @@ from flax import nnx
 from pprint import pprint
 
 from jaxpt.models import Tiny_MoE_3_Config, Tiny_MoE_3
-from jaxpt.utils import count_params, create_sharded_model
+from jaxpt.utils import count_params, create_sharded_model, make_weight_decay_mask
 
 import tiktoken
 from transformers import AutoTokenizer
@@ -228,7 +228,7 @@ plt.show()
 # First split the model into params and variables
 graphdef, params, variables = nnx.split(m, nnx.Param, nnx.Variable)
 # Then create a mask for the weight decay params
-weight_decay_mask = jax.tree.map(lambda x: len(x.value.shape) > 1, params, is_leaf=lambda n: isinstance(n, nnx.Param))
+weight_decay_mask = make_weight_decay_mask(params)
 
 tx = optax.chain(
     optax.clip_by_global_norm(trconf.max_grad_norm),

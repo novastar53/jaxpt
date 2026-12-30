@@ -4,6 +4,10 @@ import numpy as np
 import optax
 from flax import nnx
 
+from jaxpt.models import Tiny_MoE_2_Config
+from jaxpt.modules.moe import Experts
+from jaxpt.utils import make_weight_decay_mask
+
 
 class TinyClassifier(nnx.Module):
     def __init__(self):
@@ -19,13 +23,7 @@ class TinyClassifier(nnx.Module):
 
 
 def make_optimizer(model, learning_rate, weight_decay):
-    # Match the Tiny MoE trainers' rank-based mask on trainable parameters.
-    params = nnx.state(model, nnx.Param)
-    mask = jax.tree.map(
-        lambda p: p.value.ndim > 1,
-        params,
-        is_leaf=lambda node: isinstance(node, nnx.Param),
-    )
+    mask = make_weight_decay_mask(nnx.state(model, nnx.Param))
     tx = optax.adamw(learning_rate, weight_decay=weight_decay, mask=mask)
     return nnx.Optimizer(model, tx, wrt=nnx.Param)
 
@@ -71,3 +69,44 @@ def test_bias_still_learns_when_excluded_from_weight_decay():
     assert jnp.isfinite(loss)
     assert jnp.any(model.hidden.bias.value != bias)
     assert loss_fn(model) < loss
+
+
+def make_experts():
+    config = Tiny_MoE_2_Config(
+        n_experts=2, n_embed=3, n_mlp_hidden=4, moe_bias=True, dtype=jnp.float32
+    )
+    experts = Experts(config, nnx.Rngs(0))
+    # Zero-initialized parameters would hide accidental decay.
+    for param in nnx.state(experts, nnx.Param).values():
+        param.value = jnp.ones_like(param.value)
+    return experts
+
+
+def test_adamw_decays_expert_kernels_but_preserves_expert_biases():
+    experts = make_experts()
+    lr, decay = 0.1, 0.2
+    optimizer = make_optimizer(experts, lr, decay)
+    grads = jax.tree.map(jnp.zeros_like, nnx.state(experts, nnx.Param))
+    optimizer.update(experts, grads)
+
+    for kernel in (experts.w_c_fc, experts.w_gate, experts.w_c_proj):
+        np.testing.assert_allclose(kernel.value, 1 - lr * decay, rtol=1e-6)
+    for bias in (experts.b_c_fc, experts.b_gate, experts.b_c_proj):
+        np.testing.assert_array_equal(bias.value, 1.0)
+
+
+def test_expert_biases_still_learn_from_gradients():
+    with jax.sharding.Mesh(jax.devices()[:1], ("devices",)):
+        experts = make_experts()
+        optimizer = make_optimizer(experts, learning_rate=0.01, weight_decay=0.1)
+        inputs = jnp.ones((2, 1, 3))
+
+        def loss_fn(model):
+            return jnp.mean(model(inputs) ** 2)
+
+        loss, grads = nnx.value_and_grad(loss_fn)(experts)
+        optimizer.update(experts, grads)
+
+        for bias in (experts.b_c_fc, experts.b_gate, experts.b_c_proj):
+            np.testing.assert_allclose(bias.value, 0.99, rtol=1e-6)
+        assert loss_fn(experts) < loss

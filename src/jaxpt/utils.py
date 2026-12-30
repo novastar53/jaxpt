@@ -49,6 +49,20 @@ def create_sharded_model(Model, config, rngs, mesh: jax.sharding.Mesh):
 # Model State PyTree Manipulation
 
 
+def make_weight_decay_mask(params: nnx.State) -> nnx.State:
+    """Select trainable matrices and higher-rank weights for AdamW decay."""
+    def should_decay(path, param):
+        # Stacked expert biases have rank three, just like expert kernels.
+        name = path[-1].key
+        if isinstance(name, str) and (name == "bias" or name.startswith("b_")):
+            return False
+        return param.value.ndim > 1
+
+    return jax.tree.map_with_path(
+        should_decay, params, is_leaf=lambda node: isinstance(node, nnx.Param)
+    )
+
+
 def get_param(
     state: nnx.statelib.State, path: str
 ) -> nnx.variablelib.VariableState:

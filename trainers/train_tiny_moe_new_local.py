@@ -19,6 +19,7 @@ from jaxpt.checkpointers import save_checkpoint
 from jaxpt.dataloaders import DataLoader
 from jaxpt.models import Tiny_MoE, Tiny_MoE_Config
 from jaxpt.utils import (
+    make_weight_decay_mask,
     append_to_csv,
     count_params,
     create_sharded_model,
@@ -131,11 +132,7 @@ def main():
 
     schedule = trapezoidal_schedule
     params = nnx.state(m, nnx.Param)
-    weight_decay_mask = jax.tree.map(
-        lambda p: p.value.ndim > 1,
-        params,
-        is_leaf=lambda p: isinstance(p, nnx.Param),
-    )
+    weight_decay_mask = make_weight_decay_mask(params)
     tx = optax.adamw(
         schedule, b1=0.9, b2=0.95, weight_decay=0.1, mask=weight_decay_mask
     )

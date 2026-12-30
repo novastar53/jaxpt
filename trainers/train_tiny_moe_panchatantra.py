@@ -142,7 +142,7 @@ from pprint import pprint
 
 from jaxpt.infer import generate_completion_slow, generate_chat
 from jaxpt.models import Tiny_MoE_Config, Tiny_MoE
-from jaxpt.utils import count_params, create_sharded_model
+from jaxpt.utils import count_params, create_sharded_model, make_weight_decay_mask
 
 import tiktoken
 from transformers import AutoTokenizer
@@ -235,9 +235,7 @@ def trapezoidal_schedule(step):
 # First split the model into params and variables
 graphdef, params, variables = nnx.split(m, nnx.Param, nnx.Variable)
 # Then create a mask for the weight decay params
-weight_decay_mask = jax.tree.map(
-    lambda p: p.value.ndim > 1, params, is_leaf=lambda p: isinstance(p, nnx.Param)
-)
+weight_decay_mask = make_weight_decay_mask(params)
 
 tx = optax.chain(
     #optax.clip_by_global_norm(trconf.max_grad_norm),

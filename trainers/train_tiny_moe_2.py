@@ -37,6 +37,7 @@ sys.path.insert(0, jaxpt_dir)
 from jaxpt.models import Tiny_MoE_2_Config, Tiny_MoE_2
 from jaxpt.dataloaders import HuggingfaceDataLoader
 from jaxpt.utils import (
+    make_weight_decay_mask,
     generate_readable_code,
     count_params,
     create_sharded_model,
@@ -167,11 +168,7 @@ def inverse_sqrt_schedule(step):
 # Generate a weight decay mask
 # Exclude biases and layer norm /rms norm parameters
 graphdef, params, _ = nnx.split(m, nnx.Param, nnx.Variable)
-weight_decay_mask = jax.tree.map(
-    lambda x: len(x.value.shape) > 1,
-    params,
-    is_leaf=lambda n: isinstance(n, nnx.Param),
-)
+weight_decay_mask = make_weight_decay_mask(params)
 
 tx = optax.chain(
     optax.clip_by_global_norm(trconf.max_grad_norm),
